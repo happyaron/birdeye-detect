@@ -15,15 +15,27 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+import numpy as np
+
 from ..errors import ExifToolMissingError, RawDecodeError
 
 
-def worker_decode(file_str: str) -> dict[str, Any]:
+def worker_decode(file_str: str, shm_name: str | None = None) -> dict[str, Any]:
     """Decode RAW + read EXIF in a subprocess. Pure I/O.
 
-    Returns ``{file, mtime, size, rgb, preview_jpeg_bytes, exif, error}``.
-    On any per-file error the ``error`` key carries the message and the heavy
-    fields (``rgb``, ``preview_jpeg_bytes``, ``exif``) are absent.
+    When *shm_name* is provided, the decoded RGB is copied into the named
+    POSIX SharedMemory region (main owns the region; worker just attaches,
+    writes, detaches). The returned dict carries only the metadata
+    (``shm_name``, ``rgb_shape``, ``rgb_dtype``) — the ~134 MB RGB array is
+    no longer pickled across the queue.
+
+    When *shm_name* is None the legacy behaviour applies: the ``rgb``
+    ndarray is returned in the dict (used by the inline / no-pool path
+    and by tests).
+
+    Returns ``{file, mtime, size, exif, preview_jpeg_bytes,
+    rgb|shm_name+rgb_shape+rgb_dtype, error}``. On any per-file error the
+    ``error`` key carries the message and the heavy fields are absent.
     """
     # Lazy imports keep the worker module's import graph small; criterion 13
     # asserts ultralytics is never pulled in by a worker.
@@ -78,11 +90,51 @@ def worker_decode(file_str: str) -> dict[str, Any]:
             "error_kind": "raw_decode",
         }
 
-    return {
+    rgb = decoded.rgb
+    base: dict[str, Any] = {
         "file": file_str,
         "mtime": mtime,
         "size": size,
-        "rgb": decoded.rgb,
         "preview_jpeg_bytes": decoded.preview_jpeg_bytes,
         "exif": exif,
     }
+
+    if shm_name is not None:
+        # Zero-copy IPC: write rgb directly into main's shared-memory
+        # region instead of pickling the ~134 MB ndarray through the queue.
+        from multiprocessing import shared_memory
+
+        nbytes = int(rgb.nbytes)
+        try:
+            shm = shared_memory.SharedMemory(name=shm_name, create=False)
+        except (FileNotFoundError, OSError) as exc:
+            return {
+                **base,
+                "error": f"shm attach failed: {exc}",
+                "error_kind": "shm",
+            }
+        try:
+            if nbytes > shm.size:
+                return {
+                    **base,
+                    "error": (
+                        f"rgb size {nbytes} exceeds shm region size {shm.size}"
+                    ),
+                    "error_kind": "shm",
+                }
+            target = np.ndarray(rgb.shape, dtype=rgb.dtype, buffer=shm.buf)
+            target[:] = rgb
+        finally:
+            try:
+                shm.close()
+            except Exception:  # noqa: BLE001
+                pass
+        return {
+            **base,
+            "shm_name": shm_name,
+            "rgb_shape": tuple(int(x) for x in rgb.shape),
+            "rgb_dtype": str(rgb.dtype),
+            "rgb_nbytes": nbytes,
+        }
+
+    return {**base, "rgb": rgb}

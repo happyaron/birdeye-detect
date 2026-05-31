@@ -55,7 +55,17 @@ from ..output.json_sidecar import write_sidecar
 from ..output.sqlite_store import config_to_json, init_db, record_run, upsert_result
 from . import discovery, resume
 from .io_hints import is_rotational, prefetch_file
+from .shm_pool import ShmPool
 from .worker import worker_decode as _worker_decode
+
+import numpy as np
+
+# Largest RGB payload we'll allocate per shared-memory region. Sized for
+# the largest sensor we currently support (Sony A1: 8640x5760x3 = 149 MB)
+# with ~10% slack for future bodies. Multiplied by ``workers + 3`` SHM
+# regions = ~1.6 GB for the default 8-worker config; trivial against
+# typical 16–32 GB workstation RAM.
+_MAX_RGB_BYTES = 168 * 1024 * 1024  # 168 MB
 
 log = logging.getLogger(__name__)
 
@@ -585,23 +595,33 @@ def _run_pooled(
     in_flight_sharp_cap = 2  # 1 running + 1 queued; tight to bound RAM
     progress = _make_progress(len(todo))
     cursor = 0
-    # Future -> submitted cursor index; used for both the file lookup and
-    # deterministic completion ordering.
-    pending: dict[Future, int] = {}
-    sharp_pending: deque[Future] = deque()
+    # Future -> (submitted cursor index, shm region name); used for both
+    # the file lookup and deterministic completion ordering.
+    pending: dict[Future, tuple[int, str]] = {}
+    sharp_pending: deque[tuple[Future, str]] = deque()
 
     from ..core.check import precompute_detections
 
+    # Allocate one SHM region per in-flight payload, plus a couple for the
+    # main → sharpness queue overlap. Each region holds one decoded RGB
+    # ndarray; sized for the largest supported sensor (see _MAX_RGB_BYTES).
+    # Total: (workers + 2 + 1) * 168 MB ≈ 1.85 GB for default 8-worker.
+    n_shm_regions = in_flight_cap + in_flight_sharp_cap + 1
+    shm_pool = ShmPool(n_regions=n_shm_regions, size_bytes=_MAX_RGB_BYTES)
+
     def _drain_sharp_one() -> None:
-        """Block until the oldest sharpness future completes, then advance
-        the progress bar. Used to apply backpressure and at shutdown."""
+        """Block until the oldest sharpness future completes, release its
+        SHM region, then advance the progress bar."""
         if not sharp_pending:
             return
-        sf = sharp_pending.popleft()
+        sf, shm_name = sharp_pending.popleft()
         try:
             sf.result()
         except Exception as exc:  # noqa: BLE001
             log.warning("sharpness/write task failed: %s", exc)
+        # The sharpness thread is now done with this rgb view; safe for a
+        # worker to overwrite it on the next decode.
+        shm_pool.release(shm_name)
         progress.update(1)
 
     # Prefetch lookahead: fadvise this many files ahead of the cursor so
@@ -616,100 +636,128 @@ def _run_pooled(
             prefetch_file(todo[idx])
 
     ctx = get_context("spawn")
-    with ProcessPoolExecutor(max_workers=cfg.workers, mp_context=ctx) as pool, \
-            ThreadPoolExecutor(max_workers=1) as sharp_pool:
-        # prime the pool
-        while cursor < len(todo) and len(pending) < in_flight_cap:
-            f = todo[cursor]
-            _prefetch_at(cursor + prefetch_lookahead)
-            fut = pool.submit(_worker_decode, str(f))
-            pending[fut] = cursor
-            cursor += 1
+    try:
+        with ProcessPoolExecutor(max_workers=cfg.workers, mp_context=ctx) as pool, \
+                ThreadPoolExecutor(max_workers=1) as sharp_pool:
+            # prime the pool
+            while cursor < len(todo) and len(pending) < in_flight_cap:
+                f = todo[cursor]
+                _prefetch_at(cursor + prefetch_lookahead)
+                shm_name = shm_pool.acquire()
+                fut = pool.submit(_worker_decode, str(f), shm_name)
+                pending[fut] = (cursor, shm_name)
+                cursor += 1
 
-        while pending:
-            if stop_requested["flag"]:
-                break
-            done_set, _ = wait(pending, return_when=FIRST_COMPLETED, timeout=0.5)
-            if not done_set:
-                continue
-            # Process in submission order so CSV / log row order is
-            # reproducible run-to-run.
-            for fut in sorted(done_set, key=lambda f: pending[f]):
-                idx = pending.pop(fut)
-                file_path = todo[idx]
-                try:
-                    payload = fut.result()
-                except Exception as exc:  # noqa: BLE001
-                    log.warning("worker crashed on %s: %s", file_path, exc)
-                    counters["skipped"] += 1
-                    progress.update(1)
+            while pending:
+                if stop_requested["flag"]:
+                    break
+                done_set, _ = wait(pending, return_when=FIRST_COMPLETED, timeout=0.5)
+                if not done_set:
                     continue
+                # Process in submission order so CSV / log row order is
+                # reproducible run-to-run.
+                for fut in sorted(done_set, key=lambda f: pending[f][0]):
+                    idx, shm_name = pending.pop(fut)
+                    file_path = todo[idx]
+                    try:
+                        payload = fut.result()
+                    except Exception as exc:  # noqa: BLE001
+                        log.warning("worker crashed on %s: %s", file_path, exc)
+                        shm_pool.release(shm_name)
+                        counters["skipped"] += 1
+                        progress.update(1)
+                        continue
 
-                # Main thread: AF extract + YOLO (holds GPU).
-                err = payload.get("error")
-                if err:
-                    log.warning("skipping %s: %s", payload["file"], err)
-                    counters["skipped"] += 1
-                    progress.update(1)
-                    continue
+                    # Main thread: AF extract + YOLO (holds GPU).
+                    err = payload.get("error")
+                    if err:
+                        log.warning("skipping %s: %s", payload["file"], err)
+                        shm_pool.release(shm_name)
+                        counters["skipped"] += 1
+                        progress.update(1)
+                        continue
 
-                try:
-                    precomp = precompute_detections(
-                        payload["rgb"],
-                        payload["exif"],
+                    # Construct the zero-copy ndarray view from the SHM
+                    # region the worker just wrote into.
+                    if "shm_name" in payload:
+                        try:
+                            buf = shm_pool.buffer(payload["shm_name"])
+                            rgb_view = np.ndarray(
+                                payload["rgb_shape"],
+                                dtype=np.dtype(payload["rgb_dtype"]),
+                                buffer=buf,
+                            )
+                            payload["rgb"] = rgb_view
+                        except Exception as exc:  # noqa: BLE001
+                            log.warning(
+                                "shm view failed for %s: %s", file_path, exc
+                            )
+                            shm_pool.release(shm_name)
+                            counters["skipped"] += 1
+                            progress.update(1)
+                            continue
+
+                    try:
+                        precomp = precompute_detections(
+                            payload["rgb"],
+                            payload["exif"],
+                            cfg,
+                            detector=detector,
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        log.warning("precompute failed for %s: %s", file_path, exc)
+                        shm_pool.release(shm_name)
+                        counters["skipped"] += 1
+                        progress.update(1)
+                        continue
+
+                    # Backpressure: bound the sharpness queue so RGB arrays
+                    # don't pile up while writes catch up.
+                    while len(sharp_pending) >= in_flight_sharp_cap:
+                        _drain_sharp_one()
+
+                    # Sharpness thread: CPU work + writes. Single worker keeps
+                    # CSV order deterministic (FIFO).
+                    sf = sharp_pool.submit(
+                        _consume_payload,
+                        payload,
                         cfg,
+                        out_dir=out_dir,
+                        csv_path=csv_path,
+                        db_path=db_path,
+                        want_csv=want_csv,
+                        want_html=want_html,
+                        want_json=want_json,
+                        want_sqlite=want_sqlite,
+                        run_id=run_id,
+                        run_ts=run_ts,
+                        counters=counters,
+                        thumb_used=thumb_used,
+                        thumb_lookup=thumb_lookup,
                         detector=detector,
+                        precomputed=precomp,
                     )
-                except Exception as exc:  # noqa: BLE001
-                    log.warning("precompute failed for %s: %s", file_path, exc)
-                    counters["skipped"] += 1
-                    progress.update(1)
-                    continue
+                    sharp_pending.append((sf, shm_name))
 
-                # Backpressure: bound the sharpness queue so RGB arrays
-                # don't pile up while writes catch up.
-                while len(sharp_pending) >= in_flight_sharp_cap:
-                    _drain_sharp_one()
+                    # refill backpressure window
+                    while cursor < len(todo) and len(pending) < in_flight_cap:
+                        if stop_requested["flag"]:
+                            break
+                        nf = todo[cursor]
+                        _prefetch_at(cursor + prefetch_lookahead)
+                        next_shm = shm_pool.acquire()
+                        fut2 = pool.submit(_worker_decode, str(nf), next_shm)
+                        pending[fut2] = (cursor, next_shm)
+                        cursor += 1
 
-                # Sharpness thread: CPU work + writes. Single worker keeps
-                # CSV order deterministic (FIFO).
-                sf = sharp_pool.submit(
-                    _consume_payload,
-                    payload,
-                    cfg,
-                    out_dir=out_dir,
-                    csv_path=csv_path,
-                    db_path=db_path,
-                    want_csv=want_csv,
-                    want_html=want_html,
-                    want_json=want_json,
-                    want_sqlite=want_sqlite,
-                    run_id=run_id,
-                    run_ts=run_ts,
-                    counters=counters,
-                    thumb_used=thumb_used,
-                    thumb_lookup=thumb_lookup,
-                    detector=detector,
-                    precomputed=precomp,
-                )
-                sharp_pending.append(sf)
+            # Drain remaining sharpness tasks before exiting.
+            while sharp_pending:
+                _drain_sharp_one()
 
-                # refill backpressure window
-                while cursor < len(todo) and len(pending) < in_flight_cap:
-                    if stop_requested["flag"]:
-                        break
-                    nf = todo[cursor]
-                    _prefetch_at(cursor + prefetch_lookahead)
-                    fut2 = pool.submit(_worker_decode, str(nf))
-                    pending[fut2] = cursor
-                    cursor += 1
-
-        # Drain remaining sharpness tasks before exiting.
-        while sharp_pending:
-            _drain_sharp_one()
-
-        if stop_requested["flag"]:
-            pool.shutdown(wait=False, cancel_futures=True)
+            if stop_requested["flag"]:
+                pool.shutdown(wait=False, cancel_futures=True)
+    finally:
+        shm_pool.close()
 
     progress.close()
     return EXIT_OK

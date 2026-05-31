@@ -85,9 +85,15 @@ def crop_suggestions(
     suggestions: list[str] = []
 
     if frac < cfg.suggest_min_subject_frac:
-        # Conservative integer percentage — matches user-feedback fixture (3% etc.).
-        pct = int(round(100 * frac))
-        suggestions.append(f"crop tighter — subject is {pct}% of frame")
+        # Display integer percent at >=1%, one decimal below — keeps tiny
+        # subjects from displaying as "0%" which reads as "no subject" but
+        # actually means "extremely distant bird, biggest crop signal of all".
+        pct_value = 100.0 * frac
+        if pct_value >= 1.0:
+            pct = f"{int(round(pct_value))}%"
+        else:
+            pct = f"{pct_value:.1f}%"
+        suggestions.append(f"crop tighter — subject is {pct} of frame")
 
     # Edge proximity — only fires when subject is on the same half as the edge.
     cx, cy = _center(bbox)
