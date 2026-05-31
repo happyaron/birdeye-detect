@@ -39,28 +39,36 @@ log = logging.getLogger(__name__)
 READER_SENTINEL: dict[str, Any] = {"_sentinel": True}
 
 
+# Sentinel returned by _read_into_shm for files too large for the SHM slot.
+# Reader posts a special "fallback" record so the main process can dispatch
+# to the direct-path worker (which opens the file itself).
+OVERSIZED_SENTINEL = "__OVERSIZED__"
+
+
 def _read_into_shm(
     path: Path, shm_buf: memoryview, max_size: int
 ) -> tuple[int, str | None]:
     """Read *path* into the SHM region at *shm_buf*.
 
-    Returns ``(n_bytes_read, error_or_None)``. On an oversized file we
-    fail cleanly so the caller can skip and continue.
+    Returns ``(n_bytes_read, error_or_None)``. The special error value
+    :data:`OVERSIZED_SENTINEL` signals the caller to dispatch via the
+    direct-path worker fallback (never skip the file).
     """
+    try:
+        size = os.path.getsize(path)
+    except OSError as exc:
+        return 0, f"stat failed: {exc}"
+    if size == 0:
+        return 0, "empty file"
+    if size > max_size:
+        # Don't even read it — let the fallback path handle it.
+        return 0, OVERSIZED_SENTINEL
+
     try:
         # Open + read in one shot. The OS readahead with the prior
         # posix_fadvise SEQUENTIAL hint will collapse to a single big
         # sequential read on HDD — exactly what we want.
         with open(path, "rb") as f:
-            try:
-                size = os.fstat(f.fileno()).st_size
-            except OSError:
-                size = 0
-            if size > max_size:
-                return 0, (
-                    f"file size {size} exceeds raw shm slot {max_size}; "
-                    f"raise --max-raw-bytes (or skip this file)"
-                )
             data = f.read()
     except OSError as exc:
         return 0, f"read failed: {exc}"
@@ -69,8 +77,8 @@ def _read_into_shm(
     if n == 0:
         return 0, "empty file"
     if n > max_size:
-        # Defensive — fstat may have lied (special file).
-        return 0, f"file size {n} exceeds raw shm slot {max_size}"
+        # Defensive — getsize may have lied (special file races).
+        return 0, OVERSIZED_SENTINEL
 
     shm_buf[:n] = data
     return n, None

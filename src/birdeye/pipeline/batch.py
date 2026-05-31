@@ -55,7 +55,7 @@ from ..output.json_sidecar import write_sidecar
 from ..output.sqlite_store import config_to_json, init_db, record_run, upsert_result
 from . import discovery, resume
 from .io_hints import is_rotational, prefetch_file
-from .reader import READER_SENTINEL, reader_thread
+from .reader import OVERSIZED_SENTINEL, READER_SENTINEL, reader_thread
 from .shm_pool import ShmPool
 from .worker import worker_decode as _worker_decode
 from .worker import worker_decode_from_shm as _worker_decode_from_shm
@@ -72,10 +72,19 @@ import threading
 _MAX_RGB_BYTES = 168 * 1024 * 1024  # 168 MB
 
 # Largest RAW file we'll buffer per raw_shm slot for the sequential-IO
-# reader path. Canon CR3 lossless RAW from R5/R7 is 30-50 MB; Sony A1
-# ARW similar. 80 MB covers them with comfortable slack. Files exceeding
-# this are skipped with a warning rather than crashing the batch.
-_MAX_RAW_BYTES = 80 * 1024 * 1024  # 80 MB
+# reader path. Sized to fit every common compressed bird-photography
+# body on the fast path with comfortable slack:
+#   Canon CR3 lossless (R5/R7):       30-50 MB
+#   Sony A1 / A1 II compressed ARW:   ~55-65 MB
+#   Sony A7R VI compressed (expected): ~55-65 MB
+#   Sony A1 II uncompressed ARW:      55-104 MB (rarer mode)
+# 128 MB covers compressed-mode bodies with 100% slack and the
+# uncompressed A1 II (104 MB) with 23% slack. Memory cost:
+# (workers + 2) * 128 MB ≈ 1.28 GB at workers=8 — comfortable within
+# the typical workstation budget. Truly oversized files (medium
+# format, exotic raw modes) fall back to a direct-path decode where
+# the worker opens the file itself — no file is ever skipped.
+_MAX_RAW_BYTES = 128 * 1024 * 1024  # 128 MB
 
 log = logging.getLogger(__name__)
 
@@ -1006,9 +1015,10 @@ def _run_pooled_seq_io(
     progress = _make_progress(len(todo))
 
     # Pending decode futures: maps the future to the cursor index, raw_shm
-    # name, and rgb_shm name (the raw_shm is released as soon as the
-    # decode completes; rgb_shm stays through sharpness then write).
-    pending: dict[Future, tuple[int, str, str]] = {}
+    # name (None for oversized files using the direct-path fallback), and
+    # rgb_shm name. Raw_shm is released as soon as the decode completes;
+    # rgb_shm stays through sharpness then write.
+    pending: dict[Future, tuple[int, str | None, str]] = {}
     sharp_pending: deque[tuple[Future, str]] = deque()
     write_pending: deque[Future] = deque()
 
@@ -1083,8 +1093,10 @@ def _run_pooled_seq_io(
         for fut in sorted(done_set, key=lambda f: pending[f][0]):
             idx, raw_shm_name, rgb_shm_name = pending.pop(fut)
             file_path = todo[idx]
-            # The worker has read raw_shm and is done with it.
-            raw_shm_pool.release(raw_shm_name)
+            # The worker has read raw_shm (if any) and is done with it.
+            # Oversized files use the direct-path fallback with no raw_shm.
+            if raw_shm_name is not None:
+                raw_shm_pool.release(raw_shm_name)
             try:
                 payload = fut.result()
             except Exception as exc:  # noqa: BLE001
@@ -1173,7 +1185,30 @@ def _run_pooled_seq_io(
                     if item is READER_SENTINEL:
                         reader_done = True
                     elif item is not None:
-                        if item["error"] is not None:
+                        if item["error"] == OVERSIZED_SENTINEL:
+                            # File too large for the raw_shm slot — dispatch
+                            # via the direct-path worker so it can stream
+                            # the file itself. Sony A1 II uncompressed
+                            # ARWs (>100 MB) hit this path; CR3s do not.
+                            log.info(
+                                "file %s exceeds raw_shm slot; using "
+                                "direct-path decoder for this one",
+                                item["path"],
+                            )
+                            rgb_shm_name = rgb_shm_pool.acquire()
+                            fut = pool.submit(
+                                _worker_decode,
+                                str(item["path"]),
+                                rgb_shm_name,
+                            )
+                            # No raw_shm to release; pass a sentinel for
+                            # the second tuple slot.
+                            pending[fut] = (
+                                item["cursor"],
+                                None,  # no raw_shm
+                                rgb_shm_name,
+                            )
+                        elif item["error"] is not None:
                             log.warning(
                                 "skipping %s: %s", item["path"], item["error"]
                             )
