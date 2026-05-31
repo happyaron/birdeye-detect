@@ -41,6 +41,12 @@ def render_result(result: FocusResult, stream: IO[str]) -> None:
         f"global_p95={_fmt_float(result.sharpness_global_p95)}"
     )
     lines.append(f"tenengrad_eye: {_fmt_float(result.tenengrad_eye)}")
+    if result.detection_bbox is not None:
+        x1, y1, x2, y2 = result.detection_bbox
+        lines.append(
+            f"detection:    bbox=({x1},{y1})-({x2},{y2}) "
+            f"conf={_fmt_float(result.detection_confidence, precision=3)}"
+        )
     lines.append(
         "exif:         camera="
         f"{result.camera or 'n/a'} | lens={result.lens or 'n/a'} | "

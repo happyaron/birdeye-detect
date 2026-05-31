@@ -43,6 +43,7 @@ def test_csv_column_contract_exact() -> None:
     expected = (
         "file,verdict,focus_score,confidence,eye_x,eye_y,af_source,"
         "sharpness_eye,sharpness_surround,sharpness_global_p95,"
+        "detection_bbox,detection_confidence,"
         "camera,lens,aperture,shutter,iso"
     )
     assert ",".join(COLUMNS) == expected
@@ -55,6 +56,7 @@ def test_csv_first_line_is_header(tmp_path) -> None:
     expected = (
         "file,verdict,focus_score,confidence,eye_x,eye_y,af_source,"
         "sharpness_eye,sharpness_surround,sharpness_global_p95,"
+        "detection_bbox,detection_confidence,"
         "camera,lens,aperture,shutter,iso"
     )
     assert first == expected

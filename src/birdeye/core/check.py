@@ -3,10 +3,12 @@
 Steps (fail-fast ordering per issue 8a):
 1. Read EXIF -> dict. (cheap; surfaces ``ExifToolMissingError`` immediately)
 2. Extract AF point via vendor adapter.
-3. If no AF point: return `verdict="no_af_data"` with EXIF-derived metadata
-   (no RAW decode necessary).
+3. If no AF point AND strategy is af-first: return `verdict="no_af_data"`
+   with EXIF-derived metadata (no RAW decode necessary).
 4. Decode RAW -> RGB uint8.
-5. Compute eye / surround / global-p95 sharpness, focus score, verdict,
+5. Optionally run YOLO bird detection (Phase 2).
+6. Combine AF + detection via eye_localizer -> final eye coordinate.
+7. Compute eye / surround / global-p95 sharpness, focus score, verdict,
    confidence; populate `FocusResult`.
 
 All boundary-level errors are mapped at the I/O layer (`RawDecodeError`,
@@ -111,11 +113,14 @@ def _scale_af_to_image(
 
 
 def _build_no_af_result(
-    path: Path, exif: dict[str, Any], notes: list[str]
+    path: Path,
+    exif: dict[str, Any],
+    notes: list[str],
+    verdict: str = "no_af_data",
 ) -> FocusResult:
     return FocusResult(
         file=str(path.resolve()),
-        verdict="no_af_data",
+        verdict=verdict,  # type: ignore[arg-type]
         focus_score=None,
         confidence="low",
         eye_location=None,
@@ -133,8 +138,35 @@ def _build_no_af_result(
     )
 
 
+def _run_detection(
+    rgb: np.ndarray, cfg: Config, notes: list[str]
+) -> list:
+    """Try to run bird detection. Returns list of Detection or empty list."""
+    from ..detect.bird_detector import BirdDetector, ml_available
+
+    if not ml_available():
+        return []
+
+    from ..detect.device import resolve_device
+
+    try:
+        device = resolve_device(cfg.device)
+    except Exception:
+        device = "cpu"
+
+    try:
+        detector = BirdDetector(
+            model=cfg.model, device=device, imgsz=cfg.imgsz, conf=cfg.conf
+        )
+        return detector.detect(rgb)
+    except Exception as exc:
+        log.warning("model load/inference failed: %s", exc)
+        notes.append("model load failed; falling back to af-first")
+        return []
+
+
 def check_focus(path: Path, cfg: Config) -> FocusResult:
-    """Run the Phase 1 focus check on a single RAW file.
+    """Run the focus check on a single RAW file.
 
     Pipeline ordering (issue 8a): we read EXIF *before* decoding the RAW.
     EXIF is cheap and fails fast (e.g. missing exiftool binary -> exit 4);
@@ -154,13 +186,24 @@ def check_focus(path: Path, cfg: Config) -> FocusResult:
     exif = read_exif(path)
     af = extract_af_point(exif)
 
-    # Expensive: decode the RAW. We always need pixel data — even for the
-    # no-AF branch we still want to populate the camera/lens/etc metadata
-    # which is already in `exif`. So if there's no AF point we can skip
-    # decode entirely.
-    if af is None:
+    # Determine effective strategy: if ML is required but not available,
+    # fall back to af-first.
+    strategy = cfg.strategy
+    needs_detector = strategy in ("hybrid", "detector-always")
+
+    if needs_detector:
+        from ..detect.bird_detector import ml_available
+        if not ml_available():
+            notes.append("ml extra not installed; falling back to af-first")
+            strategy = "af-first"
+            needs_detector = False
+
+    # For af-first without AF data, skip RAW decode (Phase 1 optimization).
+    if strategy == "af-first" and af is None:
         return _build_no_af_result(path, exif, notes)
 
+    # For hybrid/detector-always without AF, we still need to decode for
+    # detection. For af-first with AF, we need pixels for sharpness.
     decoded = decode_raw(path)
     rgb = decoded.rgb
     h, w = rgb.shape[:2]
@@ -168,31 +211,75 @@ def check_focus(path: Path, cfg: Config) -> FocusResult:
     if h < 512 or w < 512:
         notes.append("image unusually small for a RAW; results may be unreliable")
 
-    eye_x, eye_y = _scale_af_to_image(af, image_h=h, image_w=w)
-    orig_x, orig_y = eye_x, eye_y
-    eye_x_c = int(np.clip(eye_x, 0, w - 1))
-    eye_y_c = int(np.clip(eye_y, 0, h - 1))
-    if (eye_x_c, eye_y_c) != (orig_x, orig_y):
-        notes.append(
-            f"af point clipped from ({orig_x},{orig_y}) to ({eye_x_c},{eye_y_c})"
-        )
-    af_xy = (eye_x_c, eye_y_c)
-
     gray = _to_gray(rgb)
 
-    # Search around the AF point for the sharpest local peak.
-    if cfg.search_radius > 0:
-        peak_xy, _peak_vol = sharp.find_sharpest_peak(
-            gray, af_xy, cfg.search_radius, cfg.crop_radius,
-        )
-        if peak_xy != af_xy:
+    # Run detection if strategy needs it OR if af-first has AF + ML available.
+    detections: list = []
+    if needs_detector:
+        detections = _run_detection(rgb, cfg, notes)
+    elif strategy == "af-first" and af is not None:
+        from ..detect.bird_detector import ml_available
+        if ml_available():
+            detections = _run_detection(rgb, cfg, notes)
+
+    # Scale AF coordinates to image space.
+    scaled_af = None
+    if af is not None:
+        eye_x, eye_y = _scale_af_to_image(af, image_h=h, image_w=w)
+        orig_x, orig_y = eye_x, eye_y
+        eye_x_c = int(np.clip(eye_x, 0, w - 1))
+        eye_y_c = int(np.clip(eye_y, 0, h - 1))
+        if (eye_x_c, eye_y_c) != (orig_x, orig_y):
             notes.append(
-                f"peak search shifted from af=({af_xy[0]},{af_xy[1]}) "
-                f"to ({peak_xy[0]},{peak_xy[1]})"
+                f"af point clipped from ({orig_x},{orig_y}) "
+                f"to ({eye_x_c},{eye_y_c})"
             )
-        eye_xy = peak_xy
+        scaled_af = AFPoint(
+            x=eye_x_c, y=eye_y_c,
+            frame_w=w, frame_h=h,
+            source=af.source,
+        )
+
+    # Use eye_localizer if we have detections or a non-af-first strategy.
+    if detections or strategy != "af-first":
+        from ..detect.eye_localizer import localize_eye
+
+        loc = localize_eye(scaled_af, detections, gray, cfg)
+        notes.extend(loc.notes)
+
+        if loc.eye_xy is None:
+            # No eye found -- determine verdict based on effective strategy.
+            if strategy in ("hybrid", "detector-always"):
+                return _build_no_af_result(
+                    path, exif, notes, verdict="no_detection"
+                )
+            return _build_no_af_result(path, exif, notes)
+
+        eye_xy = loc.eye_xy
+        af_source = loc.source
+        det_bbox = loc.detection.bbox if loc.detection else None
+        det_conf = loc.detection.confidence if loc.detection else None
     else:
-        eye_xy = af_xy
+        # Pure af-first path without detection (same as Phase 1).
+        assert scaled_af is not None
+        af_xy = (scaled_af.x, scaled_af.y)
+
+        if cfg.search_radius > 0:
+            peak_xy, _peak_vol = sharp.find_sharpest_peak(
+                gray, af_xy, cfg.search_radius, cfg.crop_radius,
+            )
+            if peak_xy != af_xy:
+                notes.append(
+                    f"peak search shifted from af=({af_xy[0]},{af_xy[1]}) "
+                    f"to ({peak_xy[0]},{peak_xy[1]})"
+                )
+            eye_xy = peak_xy
+        else:
+            eye_xy = af_xy
+
+        af_source = scaled_af.source
+        det_bbox = None
+        det_conf = None
 
     eye_crop = sharp.crop_eye(gray, eye_xy, cfg.crop_radius)
     sharpness_eye = sharp.variance_of_laplacian(eye_crop)
@@ -209,11 +296,6 @@ def check_focus(path: Path, cfg: Config) -> FocusResult:
         exclude_half_side=int(round(1.5 * cfg.crop_radius)),
     )
 
-    # Surround underdetermined: substitute global_p95 *only for the score
-    # computation*. Keep ``sharpness_surround`` reporting the raw measured
-    # value (or 0.0 if no pixels), and set a flag so confidence classification
-    # can exclude this measurement from the "all three < 5.0 -> low" rule —
-    # criterion 22 requires three *independent* signals.
     surround_substituted = n_surround < 100
     score_surround = global_p95 if surround_substituted else surround_var
     if surround_substituted:
@@ -226,12 +308,9 @@ def check_focus(path: Path, cfg: Config) -> FocusResult:
         threshold_good=cfg.threshold_good,
         threshold_soft=cfg.threshold_soft,
     )
-    # When the surround was substituted, exclude it from the low-signal
-    # check so we still require three independent measurements to flip to
-    # ``confidence="low"``.
     confidence = classify_confidence(
         score,
-        af.source,
+        af_source,
         sharpness_eye,
         None if surround_substituted else surround_var,
         global_p95,
@@ -246,7 +325,7 @@ def check_focus(path: Path, cfg: Config) -> FocusResult:
         focus_score=float(score),
         confidence=confidence,
         eye_location=eye_xy,
-        af_source=af.source,
+        af_source=af_source,
         sharpness_eye=float(sharpness_eye),
         sharpness_surround=float(surround_var),
         sharpness_global_p95=float(global_p95),
@@ -258,4 +337,6 @@ def check_focus(path: Path, cfg: Config) -> FocusResult:
         iso=_exif_int(exif, "ISO", "ISOSpeed", "ISOSpeedRatings"),
         notes=notes,
         surround_substituted=surround_substituted,
+        detection_bbox=det_bbox,
+        detection_confidence=det_conf,
     )

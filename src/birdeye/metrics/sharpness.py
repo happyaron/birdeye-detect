@@ -164,34 +164,49 @@ def find_sharpest_peak(
     search_radius: int,
     crop_radius: int,
     step: int | None = None,
+    bbox: tuple[int, int, int, int] | None = None,
 ) -> tuple[tuple[int, int], float]:
     """Search a neighborhood around *center* for the sharpest local peak.
 
     Scans a grid of candidate positions within *search_radius* of *center*,
     computing variance-of-Laplacian on a *crop_radius*-sized patch at each.
-    Returns ``(best_xy, best_vol)`` — the position and sharpness of the peak.
+    Returns ``(best_xy, best_vol)`` -- the position and sharpness of the peak.
+
+    When *bbox* is provided as ``(x1, y1, x2, y2)``, grid points are clipped
+    to the bbox region instead of the blind search radius. The step size is
+    still derived from *search_radius* / *crop_radius*.
     """
     if step is None:
         step = max(1, crop_radius // 2)
     x0, y0 = center
     h, w = gray.shape[:2]
 
+    if bbox is not None:
+        bx1, by1, bx2, by2 = bbox
+        x_lo = max(0, bx1)
+        x_hi = min(w - 1, bx2)
+        y_lo = max(0, by1)
+        y_hi = min(h - 1, by2)
+    else:
+        x_lo = max(0, x0 - search_radius)
+        x_hi = min(w - 1, x0 + search_radius)
+        y_lo = max(0, y0 - search_radius)
+        y_hi = min(h - 1, y0 + search_radius)
+
     best_xy = center
     best_vol = -1.0
 
-    for dy in range(-search_radius, search_radius + 1, step):
-        cy = y0 + dy
-        if cy < 0 or cy >= h:
-            continue
-        for dx in range(-search_radius, search_radius + 1, step):
-            cx = x0 + dx
-            if cx < 0 or cx >= w:
-                continue
+    cy = y_lo
+    while cy <= y_hi:
+        cx = x_lo
+        while cx <= x_hi:
             patch = crop_eye(gray, (cx, cy), crop_radius)
             vol = variance_of_laplacian(patch)
             if vol > best_vol:
                 best_vol = vol
                 best_xy = (cx, cy)
+            cx += step
+        cy += step
 
     return best_xy, best_vol
 

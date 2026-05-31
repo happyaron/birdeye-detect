@@ -25,6 +25,8 @@ COLUMNS: tuple[str, ...] = (
     "sharpness_eye",
     "sharpness_surround",
     "sharpness_global_p95",
+    "detection_bbox",
+    "detection_confidence",
     "camera",
     "lens",
     "aperture",
@@ -43,6 +45,11 @@ def _row(result: FocusResult) -> list[str]:
     def fmt_int(value: int | None) -> str:
         return "" if value is None else str(value)
 
+    if result.detection_bbox is not None:
+        det_bbox = ";".join(str(v) for v in result.detection_bbox)
+    else:
+        det_bbox = ""
+
     return [
         result.file,
         result.verdict,
@@ -54,6 +61,8 @@ def _row(result: FocusResult) -> list[str]:
         fmt_float(result.sharpness_eye),
         fmt_float(result.sharpness_surround),
         fmt_float(result.sharpness_global_p95),
+        det_bbox,
+        fmt_float(result.detection_confidence),
         result.camera or "",
         result.lens or "",
         fmt_float(result.aperture),

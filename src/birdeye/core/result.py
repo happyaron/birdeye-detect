@@ -5,9 +5,9 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Literal
 
-Verdict = Literal["perfect", "good", "soft", "missed", "no_af_data"]
+Verdict = Literal["perfect", "good", "soft", "missed", "no_af_data", "no_detection"]
 Confidence = Literal["low", "medium", "high"]
-AFSource = Literal["canon", "sony", "unknown"]
+AFSource = Literal["canon", "sony", "detector", "hybrid", "unknown"]
 
 
 @dataclass
@@ -38,3 +38,5 @@ class FocusResult:
     # sharpness < 5.0 -> low" rule continues to require three *independent*
     # signals (criterion 22).
     surround_substituted: bool = False
+    detection_bbox: tuple[int, int, int, int] | None = None
+    detection_confidence: float | None = None

@@ -96,13 +96,11 @@ def test_unsupported_strategy_exits_with_code_2(tmp_path, monkeypatch) -> None:
 
     runner = _runner()
     result = runner.invoke(
-        cli_mod.app, ["check", str(file_path), "--strategy", "hybrid"]
+        cli_mod.app, ["check", str(file_path), "--strategy", "magic-wand"]
     )
     assert result.exit_code == 2, (result.exit_code, result.stdout, result.stderr)
-    # Error message should mention 'hybrid' and 'af-first'.
     combined = (result.stdout + result.stderr).lower()
-    assert "hybrid" in combined
-    assert "af-first" in combined
+    assert "magic-wand" in combined
 
 
 # -- criterion 18 -----------------------------------------------------------
@@ -206,7 +204,8 @@ def test_config_show_prints_provenance_table(tmp_path, monkeypatch) -> None:
     # Each known config field should appear.
     for key in ["crop_radius", "surround_inner", "surround_outer", "af_trust",
                 "strategy", "output", "out", "threshold_perfect",
-                "threshold_good", "threshold_soft"]:
+                "threshold_good", "threshold_soft",
+                "device", "model", "imgsz", "conf"]:
         assert key in out, f"{key!r} missing from output:\n{out}"
     # crop_radius should be tagged 'file'.
     matching = [line for line in out.splitlines() if line.startswith("crop_radius")]
@@ -224,7 +223,8 @@ def test_config_show_keys_sorted(tmp_path, monkeypatch) -> None:
     assert result.exit_code == 0
     # Pull the leading-keyword of each row that begins with a recognized field.
     fields = []
-    known = {"af_trust", "crop_radius", "out", "output", "strategy",
+    known = {"af_trust", "conf", "crop_radius", "device", "imgsz", "model",
+             "out", "output", "search_radius", "strategy",
              "surround_inner", "surround_outer", "threshold_good",
              "threshold_perfect", "threshold_soft"}
     for line in result.stdout.splitlines():

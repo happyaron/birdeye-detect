@@ -56,7 +56,7 @@ def classify_verdict(
 
 def classify_confidence(
     score: float | None,
-    af_source: Literal["canon", "sony", "unknown"],
+    af_source: Literal["canon", "sony", "detector", "hybrid", "unknown"],
     sharpness_eye: float | None,
     sharpness_surround: float | None,
     sharpness_global_p95: float | None,

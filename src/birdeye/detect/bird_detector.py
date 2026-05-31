@@ -1,0 +1,102 @@
+"""YOLO bird detector with lazy ultralytics/torch imports.
+
+Module-level import of this file must succeed without ML dependencies installed.
+The heavy imports happen inside ``BirdDetector.detect()`` on first call.
+"""
+
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass
+
+import numpy as np
+
+log = logging.getLogger(__name__)
+
+BIRD_CLASS_ID = 14  # COCO class index for "bird"
+
+
+@dataclass
+class Detection:
+    """A single object detection result."""
+
+    bbox: tuple[int, int, int, int]  # (x1, y1, x2, y2) in image coords
+    confidence: float
+    class_id: int
+    class_name: str
+
+
+def ml_available() -> bool:
+    """Return True if ultralytics is importable."""
+    try:
+        import ultralytics  # noqa: F401
+        return True
+    except ImportError:
+        return False
+
+
+class BirdDetector:
+    """YOLOv8 bird detector with lazy model loading.
+
+    Parameters are stored in ``__init__`` but the model is not loaded until
+    the first ``detect()`` call.
+    """
+
+    def __init__(
+        self,
+        model: str = "yolov8n.pt",
+        device: str = "cpu",
+        imgsz: int = 640,
+        conf: float = 0.25,
+    ) -> None:
+        self._model_name = model
+        self._device = device
+        self._imgsz = imgsz
+        self._conf = conf
+        self._model = None  # lazy-loaded
+
+    def detect(self, rgb: np.ndarray) -> list[Detection]:
+        """Run bird detection on an RGB uint8 ndarray.
+
+        Returns detections filtered to COCO class 14 (bird), sorted by
+        confidence descending.  Raises on model-load failure; the caller
+        in ``check_focus`` catches and falls back.
+        """
+        if self._model is None:
+            from ultralytics import YOLO
+            self._model = YOLO(self._model_name)
+
+        results = self._model(
+            rgb,
+            device=self._device,
+            imgsz=self._imgsz,
+            conf=self._conf,
+            verbose=False,
+        )
+
+        detections: list[Detection] = []
+        for result in results:
+            boxes = result.boxes
+            if boxes is None:
+                continue
+            for i in range(len(boxes)):
+                cls_id = int(boxes.cls[i].item())
+                if cls_id != BIRD_CLASS_ID:
+                    continue
+                xyxy = boxes.xyxy[i].cpu().numpy()
+                detections.append(
+                    Detection(
+                        bbox=(
+                            int(round(xyxy[0])),
+                            int(round(xyxy[1])),
+                            int(round(xyxy[2])),
+                            int(round(xyxy[3])),
+                        ),
+                        confidence=float(boxes.conf[i].item()),
+                        class_id=cls_id,
+                        class_name="bird",
+                    )
+                )
+
+        detections.sort(key=lambda d: d.confidence, reverse=True)
+        return detections

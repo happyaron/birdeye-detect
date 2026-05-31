@@ -20,6 +20,10 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+ml = [
+    "ultralytics>=8.0",
+    "torch>=2.0",
+]
 dev = [
     "pytest>=8.0",
     "pytest-cov>=4.1",

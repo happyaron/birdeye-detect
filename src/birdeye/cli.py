@@ -36,7 +36,7 @@ EXIT_UNSUPPORTED = 5
 app = typer.Typer(
     add_completion=False,
     no_args_is_help=True,
-    help="birdeye — per-image bird-eye focus check (Phase 1).",
+    help="birdeye — per-image bird-eye focus check.",
 )
 config_app = typer.Typer(help="Inspect resolved configuration.", no_args_is_help=True)
 app.add_typer(config_app, name="config")
@@ -119,7 +119,19 @@ def check_cmd(
         help="trust | cross-check (cross-check degrades to trust in Phase 1).",
     ),
     strategy: Optional[str] = typer.Option(
-        None, "--strategy", help="Strategy (af-first only in Phase 1)."
+        None, "--strategy", help="Strategy: af-first, hybrid, or detector-always."
+    ),
+    device: Optional[str] = typer.Option(
+        None, "--device", help="Compute device for ML: auto, cuda, mps, or cpu."
+    ),
+    model: Optional[str] = typer.Option(
+        None, "--model", help="YOLO model name or path (default: yolov8n.pt)."
+    ),
+    imgsz: Optional[int] = typer.Option(
+        None, "--imgsz", help="YOLO input resolution (default: 640)."
+    ),
+    conf: Optional[float] = typer.Option(
+        None, "--conf", help="YOLO confidence threshold (default: 0.25)."
     ),
     threshold_perfect: Optional[float] = typer.Option(
         None, "--threshold-perfect", help="focus_score cutoff for verdict=perfect."
@@ -148,6 +160,10 @@ def check_cmd(
         "threshold_perfect": threshold_perfect,
         "threshold_good": threshold_good,
         "threshold_soft": threshold_soft,
+        "device": device,
+        "model": model,
+        "imgsz": imgsz,
+        "conf": conf,
     }
     cfg, _provenance = _resolve_config_or_die(cli_overrides, config)
 

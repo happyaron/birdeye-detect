@@ -104,7 +104,7 @@ def test_negative_crop_radius_rejected(tmp_path) -> None:
 
 def test_unsupported_strategy_rejected_at_load() -> None:
     with pytest.raises(ConfigError):
-        load(cli_overrides={"strategy": "hybrid"}, config_path=None, env={})
+        load(cli_overrides={"strategy": "magic-wand"}, config_path=None, env={})
 
 
 def test_surround_outer_must_exceed_inner(tmp_path) -> None:

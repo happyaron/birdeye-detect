@@ -17,15 +17,16 @@ from typing import Any, Literal
 from .errors import ConfigError
 
 AFTrust = Literal["trust", "cross-check"]
-Strategy = Literal["af-first"]
+Strategy = Literal["af-first", "hybrid", "detector-always"]
 OutputFormat = Literal["pretty", "csv"]
 ProvenanceSource = Literal["cli", "env", "file", "default"]
 
 DEFAULT_CONFIG_PATH = Path("~/.config/birdeye/config.toml").expanduser()
 
-_SUPPORTED_STRATEGIES: tuple[str, ...] = ("af-first",)
+_SUPPORTED_STRATEGIES: tuple[str, ...] = ("af-first", "hybrid", "detector-always")
 _SUPPORTED_AF_TRUST: tuple[str, ...] = ("trust", "cross-check")
 _SUPPORTED_OUTPUT: tuple[str, ...] = ("pretty", "csv")
+_SUPPORTED_DEVICES: tuple[str, ...] = ("auto", "cuda", "mps", "cpu")
 
 
 @dataclass(frozen=True)
@@ -43,6 +44,10 @@ class Config:
     threshold_perfect: float = 0.85
     threshold_good: float = 0.65
     threshold_soft: float = 0.40
+    device: str = "auto"
+    model: str = "yolov8n.pt"
+    imgsz: int = 640
+    conf: float = 0.25
 
 
 # Map field name -> ENV var
@@ -58,6 +63,10 @@ _ENV_KEYS: dict[str, str] = {
     "threshold_perfect": "BIRDEYE_THRESHOLD_PERFECT",
     "threshold_good": "BIRDEYE_THRESHOLD_GOOD",
     "threshold_soft": "BIRDEYE_THRESHOLD_SOFT",
+    "device": "BIRDEYE_DEVICE",
+    "model": "BIRDEYE_MODEL",
+    "imgsz": "BIRDEYE_IMGSZ",
+    "conf": "BIRDEYE_CONF",
 }
 
 
@@ -67,13 +76,21 @@ def _field_names() -> tuple[str, ...]:
 
 def _coerce(name: str, raw: Any) -> Any:
     """Coerce a raw string (from env or TOML) to the field's runtime type."""
-    if name in {"crop_radius", "surround_inner", "surround_outer"}:
+    if name in {"crop_radius", "surround_inner", "surround_outer", "imgsz"}:
         try:
             value = int(raw)
         except (TypeError, ValueError) as exc:
             raise ConfigError(f"{name!r} must be an integer, got {raw!r}") from exc
         if value <= 0:
             raise ConfigError(f"{name!r} must be positive, got {value}")
+        return value
+    if name == "search_radius":
+        try:
+            value = int(raw)
+        except (TypeError, ValueError) as exc:
+            raise ConfigError(f"{name!r} must be an integer, got {raw!r}") from exc
+        if value < 0:
+            raise ConfigError(f"{name!r} must be non-negative, got {value}")
         return value
     if name in {"threshold_perfect", "threshold_good", "threshold_soft"}:
         try:
@@ -92,10 +109,26 @@ def _coerce(name: str, raw: Any) -> Any:
     if name == "strategy":
         if raw not in _SUPPORTED_STRATEGIES:
             raise ConfigError(
-                f"strategy {raw!r} is not supported in Phase 1; "
-                f"only {_SUPPORTED_STRATEGIES} are available"
+                f"strategy {raw!r} is not supported; "
+                f"available: {_SUPPORTED_STRATEGIES}"
             )
         return raw
+    if name == "device":
+        if raw not in _SUPPORTED_DEVICES:
+            raise ConfigError(
+                f"device must be one of {_SUPPORTED_DEVICES}, got {raw!r}"
+            )
+        return raw
+    if name == "model":
+        return str(raw)
+    if name == "conf":
+        try:
+            value = float(raw)
+        except (TypeError, ValueError) as exc:
+            raise ConfigError(f"{name!r} must be a float, got {raw!r}") from exc
+        if not 0.0 <= value <= 1.0:
+            raise ConfigError(f"{name!r} must be in [0.0, 1.0], got {value}")
+        return value
     if name == "output":
         if raw not in _SUPPORTED_OUTPUT:
             raise ConfigError(
