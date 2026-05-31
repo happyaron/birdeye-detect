@@ -401,6 +401,109 @@ def run_batch(input_dir: Path, cfg: Config) -> int:
     return exit_code
 
 
+def _build_write_packet(
+    result: FocusResult,
+    payload: dict[str, Any],
+    raw_path: Path,
+    out_dir: Path,
+    *,
+    want_html: bool,
+    thumb_used: set[str],
+) -> dict[str, Any]:
+    """Construct a lightweight packet for the write thread.
+
+    Pre-extracts only the fields the write thread needs — never references
+    the SHM-backed rgb view (which becomes invalid as soon as the SHM
+    region returns to the pool after sharpness). For the rare case where
+    the RAW lacks a JPEG preview AND we need a thumbnail, we pre-resize
+    the rgb here while the sharpness thread still holds it.
+    """
+    name = thumbnail_name(raw_path, thumb_used) if want_html else None
+    thumb_path = out_dir / "thumbs" / name if (want_html and name) else None
+    preview_bytes = payload.get("preview_jpeg_bytes")
+
+    # Fallback: no embedded JPEG preview. Pre-resize the SHM-backed rgb to
+    # a small ndarray now so the write thread can finish the thumbnail
+    # after the SHM region has been released.
+    thumb_rgb_fallback = None
+    if (
+        want_html
+        and (preview_bytes is None or len(preview_bytes) == 0)
+        and payload.get("rgb") is not None
+    ):
+        try:
+            from PIL import Image as _PILImage
+            from ..output.html import THUMB_MAX_EDGE
+            arr = payload["rgb"]
+            img = _PILImage.fromarray(arr).convert("RGB")
+            img.thumbnail((THUMB_MAX_EDGE, THUMB_MAX_EDGE))
+            thumb_rgb_fallback = np.asarray(img, dtype=np.uint8)
+        except Exception:  # noqa: BLE001
+            thumb_rgb_fallback = None
+
+    return {
+        "result": result,
+        "raw_path": raw_path,
+        "mtime": int(payload["mtime"]),
+        "size": int(payload["size"]),
+        "preview_jpeg_bytes": preview_bytes,
+        "thumb_rgb_fallback": thumb_rgb_fallback,
+        "thumb_name": name,
+        "thumb_path": thumb_path,
+    }
+
+
+def _run_writes(
+    write_packet: dict[str, Any],
+    cfg: Config,
+    csv_path: Path,
+    db_path: Path,
+    *,
+    want_csv: bool,
+    want_html: bool,
+    want_json: bool,
+    want_sqlite: bool,
+    run_id: str,
+    run_ts: str,
+    counters: Counter[str],
+    thumb_lookup: dict[str, str],
+) -> None:
+    """Stage B of the per-image pipeline: CSV / JSON / SQLite / thumbnail.
+
+    Runs in the dedicated write thread (max_workers=1) so the sharpness
+    thread can immediately start on the next image while these I/O ops
+    complete. Order is preserved because the write pool is single-threaded
+    FIFO.
+    """
+    result = write_packet["result"]
+    raw_path = write_packet["raw_path"]
+    mtime = write_packet["mtime"]
+    size = write_packet["size"]
+
+    if want_csv:
+        try:
+            append_batch_row(result, csv_path, mtime, size, run_id, run_ts)
+        except ConfigError as exc:
+            log.warning("csv append failed for %s: %s", raw_path, exc)
+    if want_sqlite:
+        try:
+            upsert_result(db_path, result, mtime, size, run_id, run_ts)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("sqlite upsert failed for %s: %s", raw_path, exc)
+    if want_json:
+        write_sidecar(result, raw_path)
+    if want_html and write_packet["thumb_path"] is not None:
+        ok = write_thumbnail(
+            write_packet["thumb_rgb_fallback"],
+            write_packet["preview_jpeg_bytes"],
+            write_packet["thumb_path"],
+        )
+        if ok:
+            thumb_lookup[result.file] = write_packet["thumb_name"]
+
+    counters[result.verdict] += 1
+
+
 def _emit_result(
     result: FocusResult,
     payload: dict[str, Any],
@@ -420,31 +523,30 @@ def _emit_result(
     thumb_used: set[str],
     thumb_lookup: dict[str, str],
 ) -> None:
-    mtime = int(payload["mtime"])
-    size = int(payload["size"])
+    """Inline emitter: sharpness + writes in the same thread.
 
-    if want_csv:
-        try:
-            append_batch_row(result, csv_path, mtime, size, run_id, run_ts)
-        except ConfigError as exc:
-            log.warning("csv append failed for %s: %s", raw_path, exc)
-        # SQLite mirror — always run together when both requested.
-    if want_sqlite:
-        try:
-            upsert_result(db_path, result, mtime, size, run_id, run_ts)
-        except Exception as exc:  # noqa: BLE001
-            log.warning("sqlite upsert failed for %s: %s", raw_path, exc)
-    if want_json:
-        write_sidecar(result, raw_path)
-    if want_html:
-        rgb = payload.get("rgb")
-        preview_bytes = payload.get("preview_jpeg_bytes")
-        name = thumbnail_name(raw_path, thumb_used)
-        ok = write_thumbnail(rgb, preview_bytes, out_dir / "thumbs" / name)
-        if ok:
-            thumb_lookup[result.file] = name
-
-    counters[result.verdict] += 1
+    Used by `_run_inline` (workers <= 1) and the sync path of
+    `_consume_payload`. The pipelined `_run_pooled` calls
+    `_build_write_packet` + `_run_writes` separately.
+    """
+    write_packet = _build_write_packet(
+        result, payload, raw_path, out_dir,
+        want_html=want_html, thumb_used=thumb_used,
+    )
+    _run_writes(
+        write_packet,
+        cfg,
+        csv_path,
+        db_path,
+        want_csv=want_csv,
+        want_html=want_html,
+        want_json=want_json,
+        want_sqlite=want_sqlite,
+        run_id=run_id,
+        run_ts=run_ts,
+        counters=counters,
+        thumb_lookup=thumb_lookup,
+    )
 
 
 def _run_inline(
@@ -523,6 +625,12 @@ def _consume_payload(
     detector: Any = None,
     precomputed: Any = None,
 ) -> None:
+    """Inline path: sharpness + writes in the same thread.
+
+    Used by `_run_inline`. The pooled path runs sharpness and writes in
+    separate FIFO thread pools via `_run_sharpness_only` /
+    `_build_write_packet` / `_run_writes`.
+    """
     raw_path = Path(payload["file"])
     err = payload.get("error")
     if err:
@@ -552,6 +660,45 @@ def _consume_payload(
         counters=counters,
         thumb_used=thumb_used,
         thumb_lookup=thumb_lookup,
+    )
+
+
+def _run_sharpness_only(
+    payload: dict[str, Any],
+    cfg: Config,
+    *,
+    out_dir: Path,
+    want_html: bool,
+    counters: Counter[str],
+    thumb_used: set[str],
+    detector: Any = None,
+    precomputed: Any = None,
+) -> dict[str, Any] | None:
+    """Stage A of the pooled per-image pipeline: sharpness + build packet.
+
+    Runs in the sharpness thread pool. Returns a write-packet that the
+    write thread can consume independently — the packet holds no
+    references to the SHM-backed rgb view, so the SHM region can return
+    to the pool as soon as this stage finishes.
+
+    Returns None on per-file failure (already counted as skipped); the
+    caller skips the write submission.
+    """
+    raw_path = Path(payload["file"])
+    err = payload.get("error")
+    if err:
+        log.warning("skipping %s: %s", raw_path, err)
+        counters["skipped"] += 1
+        return None
+    result = _process_payload(
+        payload, cfg, detector=detector, precomputed=precomputed,
+    )
+    if result is None:
+        counters["skipped"] += 1
+        return None
+    return _build_write_packet(
+        result, payload, raw_path, out_dir,
+        want_html=want_html, thumb_used=thumb_used,
     )
 
 
@@ -593,12 +740,17 @@ def _run_pooled(
     """
     in_flight_cap = cfg.workers + 2
     in_flight_sharp_cap = 2  # 1 running + 1 queued; tight to bound RAM
+    in_flight_write_cap = 2  # write queue depth; same rationale
     progress = _make_progress(len(todo))
     cursor = 0
     # Future -> (submitted cursor index, shm region name); used for both
     # the file lookup and deterministic completion ordering.
     pending: dict[Future, tuple[int, str]] = {}
+    # Sharpness stage holds the SHM region until sharpness completes; then
+    # the region is released and the write stage proceeds on a lightweight
+    # write packet (no SHM dependency).
     sharp_pending: deque[tuple[Future, str]] = deque()
+    write_pending: deque[Future] = deque()
 
     from ..core.check import precompute_detections
 
@@ -606,23 +758,64 @@ def _run_pooled(
     # main → sharpness queue overlap. Each region holds one decoded RGB
     # ndarray; sized for the largest supported sensor (see _MAX_RGB_BYTES).
     # Total: (workers + 2 + 1) * 168 MB ≈ 1.85 GB for default 8-worker.
+    # The write stage uses its own write_packet (no rgb), so no extra SHM
+    # regions are needed for it.
     n_shm_regions = in_flight_cap + in_flight_sharp_cap + 1
     shm_pool = ShmPool(n_regions=n_shm_regions, size_bytes=_MAX_RGB_BYTES)
 
-    def _drain_sharp_one() -> None:
-        """Block until the oldest sharpness future completes, release its
-        SHM region, then advance the progress bar."""
+    def _drain_write_one() -> None:
+        """Block until the oldest write future completes, then advance
+        the progress bar. Used to apply backpressure and at shutdown."""
+        if not write_pending:
+            return
+        wf = write_pending.popleft()
+        try:
+            wf.result()
+        except Exception as exc:  # noqa: BLE001
+            log.warning("write task failed: %s", exc)
+        progress.update(1)
+
+    def _drain_sharp_one(write_pool: ThreadPoolExecutor) -> None:
+        """Block until the oldest sharpness future completes, hand its
+        write packet to the write pool, and release its SHM region. Does
+        NOT advance progress — the write stage owns that."""
         if not sharp_pending:
             return
         sf, shm_name = sharp_pending.popleft()
+        write_packet: dict[str, Any] | None = None
         try:
-            sf.result()
+            write_packet = sf.result()
         except Exception as exc:  # noqa: BLE001
-            log.warning("sharpness/write task failed: %s", exc)
-        # The sharpness thread is now done with this rgb view; safe for a
-        # worker to overwrite it on the next decode.
+            log.warning("sharpness task failed: %s", exc)
+        # Sharpness is done with this region (rgb view is no longer used);
+        # safe for a worker to overwrite it on the next decode. The write
+        # packet captures only lightweight data (FocusResult + small bytes).
         shm_pool.release(shm_name)
-        progress.update(1)
+
+        if write_packet is None:
+            # Failure path — already counted as skipped in
+            # _run_sharpness_only. Advance progress to keep the bar honest.
+            progress.update(1)
+            return
+
+        while len(write_pending) >= in_flight_write_cap:
+            _drain_write_one()
+        wf = write_pool.submit(
+            _run_writes,
+            write_packet,
+            cfg,
+            csv_path,
+            db_path,
+            want_csv=want_csv,
+            want_html=want_html,
+            want_json=want_json,
+            want_sqlite=want_sqlite,
+            run_id=run_id,
+            run_ts=run_ts,
+            counters=counters,
+            thumb_lookup=thumb_lookup,
+        )
+        write_pending.append(wf)
 
     # Prefetch lookahead: fadvise this many files ahead of the cursor so
     # the kernel can readahead while workers spin up. On HDD this gives the
@@ -638,7 +831,8 @@ def _run_pooled(
     ctx = get_context("spawn")
     try:
         with ProcessPoolExecutor(max_workers=cfg.workers, mp_context=ctx) as pool, \
-                ThreadPoolExecutor(max_workers=1) as sharp_pool:
+                ThreadPoolExecutor(max_workers=1) as sharp_pool, \
+                ThreadPoolExecutor(max_workers=1) as write_pool:
             # prime the pool
             while cursor < len(todo) and len(pending) < in_flight_cap:
                 f = todo[cursor]
@@ -714,26 +908,18 @@ def _run_pooled(
                     # Backpressure: bound the sharpness queue so RGB arrays
                     # don't pile up while writes catch up.
                     while len(sharp_pending) >= in_flight_sharp_cap:
-                        _drain_sharp_one()
+                        _drain_sharp_one(write_pool)
 
-                    # Sharpness thread: CPU work + writes. Single worker keeps
-                    # CSV order deterministic (FIFO).
+                    # Sharpness thread: sharpness compute + build write
+                    # packet. Single worker keeps CSV order deterministic.
                     sf = sharp_pool.submit(
-                        _consume_payload,
+                        _run_sharpness_only,
                         payload,
                         cfg,
                         out_dir=out_dir,
-                        csv_path=csv_path,
-                        db_path=db_path,
-                        want_csv=want_csv,
                         want_html=want_html,
-                        want_json=want_json,
-                        want_sqlite=want_sqlite,
-                        run_id=run_id,
-                        run_ts=run_ts,
                         counters=counters,
                         thumb_used=thumb_used,
-                        thumb_lookup=thumb_lookup,
                         detector=detector,
                         precomputed=precomp,
                     )
@@ -750,9 +936,13 @@ def _run_pooled(
                         pending[fut2] = (cursor, next_shm)
                         cursor += 1
 
-            # Drain remaining sharpness tasks before exiting.
+            # Drain remaining sharpness tasks before exiting — each one
+            # hands its packet to the write pool.
             while sharp_pending:
-                _drain_sharp_one()
+                _drain_sharp_one(write_pool)
+            # Then drain remaining writes.
+            while write_pending:
+                _drain_write_one()
 
             if stop_requested["flag"]:
                 pool.shutdown(wait=False, cancel_futures=True)
