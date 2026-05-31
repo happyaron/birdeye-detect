@@ -48,7 +48,7 @@ def test_exiftool_missing_skips_raw_decode(monkeypatch, tmp_path) -> None:
         # via the flag rather than crashing.
         from birdeye.io.raw import RawDecoded
         import numpy as np
-        return RawDecoded(rgb=np.zeros((1000, 1000, 3), dtype=np.uint8), preview_jpeg_rgb=None)
+        return RawDecoded(rgb=np.zeros((1000, 1000, 3), dtype=np.uint8), preview_jpeg_bytes=None)
 
     monkeypatch.setattr(check_mod, "read_exif", _raise_exif)
     monkeypatch.setattr(check_mod, "decode_raw", _decode)

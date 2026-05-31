@@ -21,9 +21,9 @@ from ..errors import ExifToolMissingError, RawDecodeError
 def worker_decode(file_str: str) -> dict[str, Any]:
     """Decode RAW + read EXIF in a subprocess. Pure I/O.
 
-    Returns ``{file, mtime, size, rgb, preview_jpeg_rgb, exif, error}``.
+    Returns ``{file, mtime, size, rgb, preview_jpeg_bytes, exif, error}``.
     On any per-file error the ``error`` key carries the message and the heavy
-    fields (``rgb``, ``preview_jpeg_rgb``, ``exif``) are absent.
+    fields (``rgb``, ``preview_jpeg_bytes``, ``exif``) are absent.
     """
     # Lazy imports keep the worker module's import graph small; criterion 13
     # asserts ultralytics is never pulled in by a worker.
@@ -83,6 +83,6 @@ def worker_decode(file_str: str) -> dict[str, Any]:
         "mtime": mtime,
         "size": size,
         "rgb": decoded.rgb,
-        "preview_jpeg_rgb": decoded.preview_jpeg_rgb,
+        "preview_jpeg_bytes": decoded.preview_jpeg_bytes,
         "exif": exif,
     }

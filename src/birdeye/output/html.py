@@ -52,32 +52,54 @@ def thumbnail_name(raw_path: Path, used_names: set[str]) -> str:
 
 
 def write_thumbnail(
-    rgb: np.ndarray | None, preview_jpeg_rgb: np.ndarray | None, dest: Path
+    rgb: np.ndarray | None,
+    preview_jpeg_bytes: bytes | None,
+    dest: Path,
 ) -> bool:
     """Resize and write a JPEG thumbnail. Returns True on success.
 
-    Source preference: the cheap embedded preview if present, otherwise the
-    full RGB array (downscaled).
+    Source preference: the embedded JPEG preview (decoded lazily via PIL's
+    JPEG draft mode — libjpeg DCT-domain downsample at 1/2, 1/4, or 1/8
+    so a full-size 8192-pixel embedded preview only fully decodes ~1k
+    pixels). Falls back to the full RGB ndarray if the RAW lacked a
+    preview.
     """
-    src = preview_jpeg_rgb if preview_jpeg_rgb is not None else rgb
-    if src is None or src.size == 0:
-        return False
     try:
         from PIL import Image
     except ImportError:
         log.warning("Pillow unavailable; skipping thumbnail write")
         return False
+
+    from io import BytesIO
+
     try:
-        img = Image.fromarray(np.asarray(src, dtype=np.uint8))
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        if preview_jpeg_bytes is not None and len(preview_jpeg_bytes) > 0:
+            img = Image.open(BytesIO(preview_jpeg_bytes))
+            # draft() asks libjpeg to decode at 1/2/4/8 of full size.
+            # Combined with the explicit thumbnail() call below, this gives
+            # the smallest possible decode work for a downscaled output.
+            try:
+                img.draft("RGB", (THUMB_MAX_EDGE, THUMB_MAX_EDGE))
+            except (AttributeError, OSError):
+                pass
+            img.thumbnail((THUMB_MAX_EDGE, THUMB_MAX_EDGE))
+            if img.mode != "RGB":
+                img = img.convert("RGB")
+            img.save(dest, "JPEG", quality=THUMB_QUALITY)
+            return True
+
+        if rgb is None or rgb.size == 0:
+            return False
+        img = Image.fromarray(np.asarray(rgb, dtype=np.uint8))
         img.thumbnail((THUMB_MAX_EDGE, THUMB_MAX_EDGE))
         if img.mode != "RGB":
             img = img.convert("RGB")
-        dest.parent.mkdir(parents=True, exist_ok=True)
         img.save(dest, "JPEG", quality=THUMB_QUALITY)
+        return True
     except OSError as exc:
         log.warning("failed to write thumbnail %s: %s", dest, exc)
         return False
-    return True
 
 
 # ---------------------------------------------------------------------------

@@ -6,7 +6,7 @@ Acceptance criteria covered:
 Edge cases:
 - Zero-byte RAW -> RawDecodeError (mapped to exit code 3 by the CLI)
 - Path does not exist -> RawDecodeError
-- RAW with no embedded preview -> preview_jpeg_rgb is None
+- RAW with no embedded preview -> preview_jpeg_bytes is None
 - Wrong-shape RGB from rawpy -> RawDecodeError
 """
 
@@ -71,8 +71,9 @@ def _install_fake_rawpy(monkeypatch: pytest.MonkeyPatch, fake_obj_or_exc) -> Non
 # -- criterion 20 ----------------------------------------------------------
 
 def test_decode_raw_exposes_preview_when_present(tmp_path, monkeypatch) -> None:
-    """preview_jpeg_rgb is a uint8 ndarray of shape (h, w, 3) when the RAW
-    contains a JPEG preview."""
+    """preview_jpeg_bytes is the raw JPEG bytes when the RAW contains a
+    JPEG preview — no decode happens in io.raw, the thumbnail writer
+    handles that lazily with PIL draft mode."""
     try:
         from io import BytesIO
         from PIL import Image
@@ -96,14 +97,15 @@ def test_decode_raw_exposes_preview_when_present(tmp_path, monkeypatch) -> None:
     assert isinstance(decoded.rgb, np.ndarray)
     assert decoded.rgb.dtype == np.uint8
     assert decoded.rgb.shape == (1000, 1000, 3)
-    assert decoded.preview_jpeg_rgb is not None
-    assert decoded.preview_jpeg_rgb.dtype == np.uint8
-    assert decoded.preview_jpeg_rgb.ndim == 3
-    assert decoded.preview_jpeg_rgb.shape[2] == 3
+    assert decoded.preview_jpeg_bytes is not None
+    assert isinstance(decoded.preview_jpeg_bytes, bytes)
+    # Should round-trip back through PIL.
+    img = Image.open(BytesIO(decoded.preview_jpeg_bytes))
+    assert img.size == (8, 8)
 
 
 def test_decode_raw_preview_is_none_when_absent(tmp_path, monkeypatch) -> None:
-    """RAW with no embedded preview -> preview_jpeg_rgb is None."""
+    """RAW with no embedded preview -> preview_jpeg_bytes is None."""
     rgb = np.zeros((1000, 1000, 3), dtype=np.uint8)
     fake = _FakeRaw(rgb=rgb, thumb=None)
     _install_fake_rawpy(monkeypatch, fake)
@@ -111,7 +113,7 @@ def test_decode_raw_preview_is_none_when_absent(tmp_path, monkeypatch) -> None:
     path = tmp_path / "shot.cr3"
     path.write_bytes(b"x")
     decoded = raw_mod.decode_raw(path)
-    assert decoded.preview_jpeg_rgb is None
+    assert decoded.preview_jpeg_bytes is None
 
 
 # -- edge cases ------------------------------------------------------------

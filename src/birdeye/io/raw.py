@@ -27,13 +27,15 @@ class RawDecoded:
     ----------
     rgb
         Full-resolution image, `uint8`, shape `(H, W, 3)`, RGB channel order.
-    preview_jpeg_rgb
-        Embedded preview decoded to RGB `uint8`, or `None` if the RAW had no
-        preview.
+    preview_jpeg_bytes
+        Embedded preview as raw JPEG bytes (e.g. the camera-generated full-
+        size preview every Canon CR3 contains), or ``None`` if the RAW had no
+        preview. The HTML thumbnail writer can decode this lazily with PIL's
+        JPEG draft mode — no full-resolution intermediate ndarray is needed.
     """
 
     rgb: np.ndarray
-    preview_jpeg_rgb: np.ndarray | None
+    preview_jpeg_bytes: bytes | None
 
 
 def _check_path(path: Path) -> None:
@@ -49,8 +51,15 @@ def _check_path(path: Path) -> None:
         raise RawDecodeError(f"could not decode RAW: empty file: {path}")
 
 
-def _extract_preview(raw_obj: object) -> np.ndarray | None:
-    """Best-effort preview extraction. Returns RGB uint8 ndarray or None."""
+def _extract_preview(raw_obj: object) -> bytes | None:
+    """Best-effort preview extraction. Returns JPEG bytes or None.
+
+    For cameras whose embedded preview is JPEG (Canon CR3, most Sony ARW)
+    this is a near-free byte copy — no decode happens here. For the rare
+    BITMAP-format case (older or non-Canon/Sony bodies) we encode the
+    bitmap to a JPEG inside the worker so the downstream pipeline only
+    has to handle one type.
+    """
     try:
         import rawpy  # noqa: F401  (only imported to access exception class)
     except ImportError:
@@ -66,25 +75,31 @@ def _extract_preview(raw_obj: object) -> np.ndarray | None:
     data = getattr(thumb, "data", None)
     if data is None:
         return None
-    # rawpy.ThumbFormat: JPEG -> bytes; BITMAP -> ndarray already.
     fmt_name = getattr(fmt, "name", str(fmt)).upper() if fmt is not None else ""
+    # JPEG: hand back the raw bytes; the thumbnail writer will use PIL
+    # draft mode to do a cheap DCT-domain downsample.
     if "JPEG" in fmt_name or isinstance(data, (bytes, bytearray)):
-        try:
-            from PIL import Image
-        except ImportError:
-            return None
-        try:
-            img = Image.open(BytesIO(bytes(data))).convert("RGB")
-        except Exception as exc:  # noqa: BLE001
-            log.debug("preview JPEG decode failed: %s", exc)
-            return None
-        return np.asarray(img, dtype=np.uint8)
+        return bytes(data)
+    # BITMAP: encode to JPEG in the worker so the rest of the pipeline
+    # only has to handle one type. Quality 90 matches the typical embedded
+    # camera JPEG quality.
     if isinstance(data, np.ndarray):
         arr = data
         if arr.dtype != np.uint8:
             arr = arr.astype(np.uint8, copy=False)
         if arr.ndim == 3 and arr.shape[2] >= 3:
-            return arr[..., :3].copy()
+            try:
+                from PIL import Image
+            except ImportError:
+                return None
+            try:
+                img = Image.fromarray(arr[..., :3])
+                buf = BytesIO()
+                img.save(buf, "JPEG", quality=90)
+                return buf.getvalue()
+            except Exception as exc:  # noqa: BLE001
+                log.debug("bitmap-preview encode failed: %s", exc)
+                return None
     return None
 
 
@@ -146,4 +161,4 @@ def decode_raw(path: Path) -> RawDecoded:
             except Exception:  # noqa: BLE001
                 pass
 
-    return RawDecoded(rgb=rgb, preview_jpeg_rgb=preview)
+    return RawDecoded(rgb=rgb, preview_jpeg_bytes=preview)

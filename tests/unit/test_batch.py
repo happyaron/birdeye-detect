@@ -155,7 +155,7 @@ class _BatchIOPatcher:
             raise self.decode_errors[s]
         rgb = self.rgb_map.get(s, self.default_rgb)
         from birdeye.io.raw import RawDecoded
-        return RawDecoded(rgb=rgb, preview_jpeg_rgb=None)
+        return RawDecoded(rgb=rgb, preview_jpeg_bytes=None)
 
     def _exif(self, path: Path):
         s = str(path)

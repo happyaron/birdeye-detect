@@ -173,7 +173,7 @@ def patch_check_io(monkeypatch: pytest.MonkeyPatch):
         exif = exif if exif is not None else {}
 
         def _decode(_path: Path) -> RawDecoded:
-            return RawDecoded(rgb=rgb, preview_jpeg_rgb=None)
+            return RawDecoded(rgb=rgb, preview_jpeg_bytes=None)
 
         def _read_exif(_path: Path) -> dict[str, Any]:
             return dict(exif)

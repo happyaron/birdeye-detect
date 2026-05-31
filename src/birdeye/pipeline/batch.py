@@ -428,9 +428,9 @@ def _emit_result(
         write_sidecar(result, raw_path)
     if want_html:
         rgb = payload.get("rgb")
-        preview = payload.get("preview_jpeg_rgb")
+        preview_bytes = payload.get("preview_jpeg_bytes")
         name = thumbnail_name(raw_path, thumb_used)
-        ok = write_thumbnail(rgb, preview, out_dir / "thumbs" / name)
+        ok = write_thumbnail(rgb, preview_bytes, out_dir / "thumbs" / name)
         if ok:
             thumb_lookup[result.file] = name
 
