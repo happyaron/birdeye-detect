@@ -100,3 +100,32 @@ class BirdDetector:
 
         detections.sort(key=lambda d: d.confidence, reverse=True)
         return detections
+
+    def detect_around(
+        self,
+        rgb: np.ndarray,
+        center: tuple[int, int],
+        crop_half: int = 1024,
+    ) -> list[Detection]:
+        """Crop around *center*, detect, and map bboxes back to full-image coords.
+
+        This gives YOLO a much higher effective resolution on the region
+        of interest — a 2048×2048 crop downscaled to 640 is 3.2:1 instead
+        of 12.8:1 on a full 8192-wide frame.
+        """
+        h, w = rgb.shape[:2]
+        cx, cy = center
+        x1 = max(0, cx - crop_half)
+        y1 = max(0, cy - crop_half)
+        x2 = min(w, cx + crop_half)
+        y2 = min(h, cy + crop_half)
+        crop = rgb[y1:y2, x1:x2]
+
+        detections = self.detect(crop)
+
+        # Offset bboxes back to full-image coordinates.
+        for det in detections:
+            bx1, by1, bx2, by2 = det.bbox
+            det.bbox = (bx1 + x1, by1 + y1, bx2 + x1, by2 + y1)
+
+        return detections

@@ -414,7 +414,7 @@ def test_no_af_detector_always_finds_bird(patch_check_io, tmp_path, monkeypatch)
     import birdeye.core.check as check_mod
     original_run = check_mod._run_detection
 
-    def fake_run(rgb, cfg, notes):
+    def fake_run(rgb, cfg, notes, af_center=None):
         return [det]
 
     monkeypatch.setattr(check_mod, "_run_detection", fake_run)
@@ -469,7 +469,7 @@ def test_no_af_detector_finds_nothing(patch_check_io, tmp_path, monkeypatch):
     monkeypatch.setattr(bd_mod, "ml_available", lambda: True)
 
     import birdeye.core.check as check_mod
-    monkeypatch.setattr(check_mod, "_run_detection", lambda rgb, cfg, notes: [])
+    monkeypatch.setattr(check_mod, "_run_detection", lambda rgb, cfg, notes, af_center=None: [])
 
     from birdeye.core.check import check_focus
     cfg = _default_cfg(strategy="detector-always")
@@ -504,7 +504,7 @@ def test_peak_search_constrained_by_bbox(patch_check_io, tmp_path, monkeypatch):
     monkeypatch.setattr(bd_mod, "ml_available", lambda: True)
 
     import birdeye.core.check as check_mod
-    monkeypatch.setattr(check_mod, "_run_detection", lambda rgb, cfg, notes: [det])
+    monkeypatch.setattr(check_mod, "_run_detection", lambda rgb, cfg, notes, af_center=None: [det])
 
     from birdeye.core.check import check_focus
     cfg = _default_cfg(strategy="af-first")

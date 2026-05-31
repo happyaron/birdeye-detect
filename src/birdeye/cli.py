@@ -107,6 +107,9 @@ def check_cmd(
     search_radius: Optional[int] = typer.Option(
         None, "--search-radius", help="Search radius around AF point for sharpest peak (px, 0=disable)."
     ),
+    detection_crop: Optional[int] = typer.Option(
+        None, "--detection-crop", help="Half-side of crop around AF point for YOLO detection (px, default 1024)."
+    ),
     surround_inner: Optional[int] = typer.Option(
         None, "--surround-inner", help="Inner radius of surround annulus (px)."
     ),
@@ -151,6 +154,7 @@ def check_cmd(
     cli_overrides = {
         "crop_radius": crop_radius,
         "search_radius": search_radius,
+        "detection_crop": detection_crop,
         "surround_inner": surround_inner,
         "surround_outer": surround_outer,
         "af_trust": af_trust,

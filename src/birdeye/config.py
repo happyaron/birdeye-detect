@@ -35,6 +35,7 @@ class Config:
 
     crop_radius: int = 64
     search_radius: int = 384
+    detection_crop: int = 1024
     surround_inner: int = 64
     surround_outer: int = 192
     af_trust: AFTrust = "trust"
@@ -54,6 +55,7 @@ class Config:
 _ENV_KEYS: dict[str, str] = {
     "crop_radius": "BIRDEYE_CROP_RADIUS",
     "search_radius": "BIRDEYE_SEARCH_RADIUS",
+    "detection_crop": "BIRDEYE_DETECTION_CROP",
     "surround_inner": "BIRDEYE_SURROUND_INNER",
     "surround_outer": "BIRDEYE_SURROUND_OUTER",
     "af_trust": "BIRDEYE_AF_TRUST",
@@ -76,7 +78,7 @@ def _field_names() -> tuple[str, ...]:
 
 def _coerce(name: str, raw: Any) -> Any:
     """Coerce a raw string (from env or TOML) to the field's runtime type."""
-    if name in {"crop_radius", "surround_inner", "surround_outer", "imgsz"}:
+    if name in {"crop_radius", "detection_crop", "surround_inner", "surround_outer", "imgsz"}:
         try:
             value = int(raw)
         except (TypeError, ValueError) as exc:

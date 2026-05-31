@@ -139,9 +139,17 @@ def _build_no_af_result(
 
 
 def _run_detection(
-    rgb: np.ndarray, cfg: Config, notes: list[str]
+    rgb: np.ndarray,
+    cfg: Config,
+    notes: list[str],
+    af_center: tuple[int, int] | None = None,
 ) -> list:
-    """Try to run bird detection. Returns list of Detection or empty list."""
+    """Try to run bird detection. Returns list of Detection or empty list.
+
+    When *af_center* is provided, crops around that point before running
+    YOLO so small/distant birds get a much higher effective resolution.
+    Falls back to full-frame detection when no AF data is available.
+    """
     from ..detect.bird_detector import BirdDetector, ml_available
 
     if not ml_available():
@@ -158,6 +166,19 @@ def _run_detection(
         detector = BirdDetector(
             model=cfg.model, device=device, imgsz=cfg.imgsz, conf=cfg.conf
         )
+        if af_center is not None:
+            dets = detector.detect_around(
+                rgb, af_center, crop_half=cfg.detection_crop,
+            )
+            if dets:
+                notes.append(
+                    f"detection ran on {2*cfg.detection_crop}px crop "
+                    f"around af ({af_center[0]},{af_center[1]})"
+                )
+                return dets
+            # Crop missed — try full frame as fallback.
+            notes.append("crop detection missed; retrying full frame")
+
         return detector.detect(rgb)
     except Exception as exc:
         log.warning("model load/inference failed: %s", exc)
@@ -213,17 +234,9 @@ def check_focus(path: Path, cfg: Config) -> FocusResult:
 
     gray = _to_gray(rgb)
 
-    # Run detection if strategy needs it OR if af-first has AF + ML available.
-    detections: list = []
-    if needs_detector:
-        detections = _run_detection(rgb, cfg, notes)
-    elif strategy == "af-first" and af is not None:
-        from ..detect.bird_detector import ml_available
-        if ml_available():
-            detections = _run_detection(rgb, cfg, notes)
-
-    # Scale AF coordinates to image space.
+    # Scale AF coordinates to image space (needed before detection for crop).
     scaled_af = None
+    af_center: tuple[int, int] | None = None
     if af is not None:
         eye_x, eye_y = _scale_af_to_image(af, image_h=h, image_w=w)
         orig_x, orig_y = eye_x, eye_y
@@ -239,6 +252,17 @@ def check_focus(path: Path, cfg: Config) -> FocusResult:
             frame_w=w, frame_h=h,
             source=af.source,
         )
+        af_center = (eye_x_c, eye_y_c)
+
+    # Run detection if strategy needs it OR if af-first has AF + ML available.
+    # Pass af_center so the detector can crop around it for better recall.
+    detections: list = []
+    if needs_detector:
+        detections = _run_detection(rgb, cfg, notes, af_center=af_center)
+    elif strategy == "af-first" and af is not None:
+        from ..detect.bird_detector import ml_available
+        if ml_available():
+            detections = _run_detection(rgb, cfg, notes, af_center=af_center)
 
     # Use eye_localizer if we have detections or a non-af-first strategy.
     if detections or strategy != "af-first":
