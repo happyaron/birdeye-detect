@@ -576,7 +576,7 @@ def test_config_model_from_cli(clean_env):
 
 def test_config_imgsz_default(clean_env):
     cfg, prov = load(cli_overrides={})
-    assert cfg.imgsz == 640
+    assert cfg.imgsz == 1280
     assert prov["imgsz"] == "default"
 
 

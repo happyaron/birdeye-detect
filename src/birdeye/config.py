@@ -46,8 +46,8 @@ class Config:
     threshold_good: float = 0.65
     threshold_soft: float = 0.40
     device: str = "auto"
-    model: str = "yolov8n.pt"
-    imgsz: int = 640
+    model: str = "yolov8l.pt"
+    imgsz: int = 1280
     conf: float = 0.25
 
 
