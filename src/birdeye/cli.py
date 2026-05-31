@@ -226,6 +226,131 @@ def check_cmd(
     raise typer.Exit(EXIT_OK)
 
 
+@app.command("batch")
+def batch_cmd(
+    directory: Path = typer.Argument(
+        ..., help="Directory to scan for .CR3 / .ARW files."
+    ),
+    output: Optional[str] = typer.Option(
+        None,
+        "--output",
+        help=(
+            "Comma-separated subset of {html,csv,json,sqlite}. "
+            "Repeat to override; last wins. Default: html,csv."
+        ),
+    ),
+    out_dir: Optional[Path] = typer.Option(
+        None, "--out-dir", help="Destination directory (default: DIR/.birdeye/)."
+    ),
+    workers: Optional[int] = typer.Option(
+        None, "--workers", help="Worker process count (>= 1; default cpu_count-1)."
+    ),
+    force: bool = typer.Option(
+        False, "--force", help="Re-process every file even if already in results.csv."
+    ),
+    recursive: Optional[bool] = typer.Option(
+        None,
+        "--recursive/--no-recursive",
+        help="Walk subdirectories (default: yes).",
+    ),
+    strategy: Optional[str] = typer.Option(
+        None, "--strategy", help="Strategy: af-first, hybrid, or detector-always."
+    ),
+    device: Optional[str] = typer.Option(
+        None, "--device", help="Compute device for ML: auto, cuda, mps, or cpu."
+    ),
+    model: Optional[str] = typer.Option(
+        None, "--model", help="YOLO model name or path."
+    ),
+    imgsz: Optional[int] = typer.Option(
+        None, "--imgsz", help="YOLO input resolution."
+    ),
+    conf: Optional[float] = typer.Option(
+        None, "--conf", help="YOLO confidence threshold."
+    ),
+    crop_radius: Optional[int] = typer.Option(
+        None, "--crop-radius", help="Half-side of square eye crop (px)."
+    ),
+    surround_inner: Optional[int] = typer.Option(
+        None, "--surround-inner", help="Inner radius of surround annulus (px)."
+    ),
+    surround_outer: Optional[int] = typer.Option(
+        None, "--surround-outer", help="Outer radius of surround annulus (px)."
+    ),
+    af_trust: Optional[str] = typer.Option(
+        None, "--af-trust", help="trust | cross-check."
+    ),
+    threshold_perfect: Optional[float] = typer.Option(
+        None, "--threshold-perfect", help="focus_score cutoff for verdict=perfect."
+    ),
+    threshold_good: Optional[float] = typer.Option(
+        None, "--threshold-good", help="focus_score cutoff for verdict=good."
+    ),
+    threshold_soft: Optional[float] = typer.Option(
+        None, "--threshold-soft", help="focus_score cutoff for verdict=soft."
+    ),
+    suggest_enable: Optional[bool] = typer.Option(
+        None,
+        "--suggest-enable/--no-suggest-enable",
+        help="Toggle conservative crop/exposure suggestions (default on).",
+    ),
+    config: Optional[Path] = typer.Option(
+        None, "--config", help="Override path to config.toml."
+    ),
+) -> None:
+    """Batch-process a directory of RAW files into CSV / HTML / JSON / SQLite."""
+
+    if not directory.exists():
+        typer.echo(f"error: directory does not exist: {directory}", err=True)
+        raise typer.Exit(EXIT_USAGE)
+    if not directory.is_dir():
+        typer.echo(f"error: not a directory: {directory}", err=True)
+        raise typer.Exit(EXIT_USAGE)
+
+    # Pre-validate --workers before config load so we get the documented
+    # error message even when the user also supplied other invalid flags.
+    if workers is not None and workers < 1:
+        typer.echo(
+            f"error: workers must be >= 1, got {workers}", err=True
+        )
+        raise typer.Exit(EXIT_USAGE)
+
+    parsed_formats: Optional[tuple[str, ...]] = None
+    if output is not None:
+        from .config import parse_output_formats
+        try:
+            parsed_formats = parse_output_formats(output)
+        except ConfigError as exc:
+            typer.echo(f"error: {exc}", err=True)
+            raise typer.Exit(EXIT_USAGE) from exc
+
+    cli_overrides: dict = {
+        "workers": workers,
+        "out_dir": out_dir,
+        "force": force if force else None,  # only override when explicitly set True
+        "recursive": recursive,
+        "output_formats": parsed_formats,
+        "strategy": strategy,
+        "device": device,
+        "model": model,
+        "imgsz": imgsz,
+        "conf": conf,
+        "crop_radius": crop_radius,
+        "surround_inner": surround_inner,
+        "surround_outer": surround_outer,
+        "af_trust": af_trust,
+        "threshold_perfect": threshold_perfect,
+        "threshold_good": threshold_good,
+        "threshold_soft": threshold_soft,
+        "suggest_enable": suggest_enable,
+    }
+    cfg, _provenance = _resolve_config_or_die(cli_overrides, config)
+
+    from .pipeline.batch import run_batch
+    rc = run_batch(directory, cfg)
+    raise typer.Exit(rc)
+
+
 @config_app.command("show")
 def config_show_cmd(
     config: Optional[Path] = typer.Option(

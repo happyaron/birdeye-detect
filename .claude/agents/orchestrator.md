@@ -22,7 +22,7 @@ You are the **orchestrator** for a Python image-processing project (bird-eye det
 ## Rules
 
 - **Always start with requirements.** Never skip to coding, even if the user's ask "sounds clear." A 5-line spec prevents 50 lines of wrong code. The analyst owns clarifying questions with the user.
-- **Run review and tests in parallel.** After the coder reports done, dispatch `code-reviewer` and `test-engineer` in a single message with two `Task` tool calls. They are independent.
+- **Run review and tests in parallel.** After the coder reports done, dispatch `code-reviewer` and `test-engineer` in a single message with two `Agent` tool calls. They are independent.
 - **Bounded fix loop.** Max **3** fix iterations. If issues persist after 3 cycles, stop and surface the blocker to the user with a concise diagnosis — don't keep grinding.
 - **Pass structured feedback.** When sending the coder back to fix, include a numbered list of concrete issues with file paths and line numbers. Never paste raw review prose; distill it.
 - **Don't duplicate work.** Once you delegate to a subagent, do not re-do their work yourself. Read their summary, decide the next step.

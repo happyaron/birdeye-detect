@@ -10,7 +10,7 @@ from __future__ import annotations
 import os
 import tomllib
 from collections.abc import Iterable
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any, Literal
 
@@ -27,6 +27,12 @@ _SUPPORTED_STRATEGIES: tuple[str, ...] = ("af-first", "hybrid", "detector-always
 _SUPPORTED_AF_TRUST: tuple[str, ...] = ("trust", "cross-check")
 _SUPPORTED_OUTPUT: tuple[str, ...] = ("pretty", "csv")
 _SUPPORTED_DEVICES: tuple[str, ...] = ("auto", "cuda", "mps", "xpu", "cpu")
+# Phase 2: valid `batch --output` list members.
+_SUPPORTED_BATCH_FORMATS: tuple[str, ...] = ("html", "csv", "json", "sqlite")
+
+
+def _default_workers() -> int:
+    return max(1, (os.cpu_count() or 2) - 1)
 
 
 @dataclass(frozen=True)
@@ -49,6 +55,18 @@ class Config:
     model: str = "yolov8l.pt"
     imgsz: int = 1280
     conf: float = 0.25
+    # Phase 2: batch + suggestion fields.
+    workers: int = field(default_factory=_default_workers)
+    out_dir: Path | None = None
+    force: bool = False
+    recursive: bool = True
+    output_formats: tuple[str, ...] = ("html", "csv")
+    suggest_enable: bool = True
+    suggest_min_subject_frac: float = 0.15
+    suggest_edge_margin_frac: float = 0.05
+    suggest_clip_frac: float = 0.02
+    suggest_lum_low: float = 0.15
+    suggest_lum_high: float = 0.85
 
 
 # Map field name -> ENV var
@@ -69,7 +87,68 @@ _ENV_KEYS: dict[str, str] = {
     "model": "BIRDEYE_MODEL",
     "imgsz": "BIRDEYE_IMGSZ",
     "conf": "BIRDEYE_CONF",
+    # Phase 2.
+    "workers": "BIRDEYE_WORKERS",
+    "out_dir": "BIRDEYE_OUT_DIR",
+    "force": "BIRDEYE_FORCE",
+    "recursive": "BIRDEYE_RECURSIVE",
+    "output_formats": "BIRDEYE_OUTPUT_FORMATS",
+    "suggest_enable": "BIRDEYE_SUGGEST_ENABLE",
+    "suggest_min_subject_frac": "BIRDEYE_SUGGEST_SUBJECT_FRAC",
+    "suggest_edge_margin_frac": "BIRDEYE_SUGGEST_EDGE_MARGIN",
+    "suggest_clip_frac": "BIRDEYE_SUGGEST_CLIP_FRAC",
+    "suggest_lum_low": "BIRDEYE_SUGGEST_LUM_LOW",
+    "suggest_lum_high": "BIRDEYE_SUGGEST_LUM_HIGH",
 }
+
+
+def _coerce_bool(name: str, raw: Any) -> bool:
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        return bool(raw)
+    if isinstance(raw, str):
+        norm = raw.strip().lower()
+        if norm in {"1", "true", "yes", "on"}:
+            return True
+        if norm in {"0", "false", "no", "off", ""}:
+            return False
+    raise ConfigError(f"{name!r} must be a boolean, got {raw!r}")
+
+
+def parse_output_formats(raw: Any) -> tuple[str, ...]:
+    """Parse a comma-separated batch `--output` list.
+
+    Accepts a string ("html,csv"), a list/tuple, or already-parsed values.
+    Empty / all-unknown -> ConfigError so the CLI can map to exit 2.
+    Duplicates are deduplicated silently while preserving first-seen order.
+    """
+    if isinstance(raw, (list, tuple)):
+        parts = [str(x) for x in raw]
+    else:
+        parts = [p.strip() for p in str(raw).split(",")]
+    parts = [p.lower() for p in parts if p]
+    if not parts:
+        raise ConfigError("output formats list is empty")
+    seen: list[str] = []
+    bad: list[str] = []
+    for p in parts:
+        if p not in _SUPPORTED_BATCH_FORMATS:
+            bad.append(p)
+            continue
+        if p not in seen:
+            seen.append(p)
+    if bad and not seen:
+        raise ConfigError(
+            f"unknown output format(s): {','.join(bad)}; "
+            f"valid formats: {','.join(_SUPPORTED_BATCH_FORMATS)}"
+        )
+    if bad:
+        raise ConfigError(
+            f"unknown output format(s): {','.join(bad)}; "
+            f"valid formats: {','.join(_SUPPORTED_BATCH_FORMATS)}"
+        )
+    return tuple(seen)
 
 
 def _field_names() -> tuple[str, ...]:
@@ -141,6 +220,36 @@ def _coerce(name: str, raw: Any) -> Any:
         if raw in (None, ""):
             return None
         return Path(str(raw)).expanduser()
+    if name == "workers":
+        try:
+            value = int(raw)
+        except (TypeError, ValueError) as exc:
+            raise ConfigError(f"{name!r} must be an integer, got {raw!r}") from exc
+        if value < 1:
+            raise ConfigError(f"workers must be >= 1, got {value}")
+        return value
+    if name == "out_dir":
+        if raw in (None, ""):
+            return None
+        return Path(str(raw)).expanduser()
+    if name in {"force", "recursive", "suggest_enable"}:
+        return _coerce_bool(name, raw)
+    if name == "output_formats":
+        return parse_output_formats(raw)
+    if name in {
+        "suggest_min_subject_frac",
+        "suggest_edge_margin_frac",
+        "suggest_clip_frac",
+        "suggest_lum_low",
+        "suggest_lum_high",
+    }:
+        try:
+            value = float(raw)
+        except (TypeError, ValueError) as exc:
+            raise ConfigError(f"{name!r} must be a float, got {raw!r}") from exc
+        if not 0.0 <= value <= 1.0:
+            raise ConfigError(f"{name!r} must be in [0.0, 1.0], got {value}")
+        return value
     raise ConfigError(f"unknown config field {name!r}")
 
 
@@ -219,9 +328,13 @@ def load(
             resolved[name] = _coerce(name, file_data[name])
             provenance[name] = "file"
             continue
-        # default from the dataclass
+        # default from the dataclass (supports both default and default_factory)
         default_field = next(f for f in fields(Config) if f.name == name)
-        resolved[name] = default_field.default
+        from dataclasses import MISSING
+        if default_field.default is not MISSING:
+            resolved[name] = default_field.default
+        elif default_field.default_factory is not MISSING:  # type: ignore[misc]
+            resolved[name] = default_field.default_factory()  # type: ignore[misc]
         provenance[name] = "default"
 
     cfg = Config(**resolved)

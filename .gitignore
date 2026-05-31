@@ -12,3 +12,4 @@ htmlcov/
 examples/raw/*.CR3
 examples/raw/*.ARW
 *.pt
+*.birdeye.json

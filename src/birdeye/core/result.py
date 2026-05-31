@@ -40,3 +40,7 @@ class FocusResult:
     surround_substituted: bool = False
     detection_bbox: tuple[int, int, int, int] | None = None
     detection_confidence: float | None = None
+    # Phase 2: conservative crop/exposure suggestions; `[]` for a well-framed,
+    # well-exposed photo. Never contains the word "delete" (enforced at the
+    # engine level — distant subjects are surfaced as crop hints, not deletes).
+    suggestions: list[str] = field(default_factory=list)

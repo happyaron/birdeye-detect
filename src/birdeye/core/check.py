@@ -143,34 +143,45 @@ def _run_detection(
     cfg: Config,
     notes: list[str],
     af_center: tuple[int, int] | None = None,
+    detector: Any = None,
 ) -> list:
     """Try to run bird detection. Returns list of Detection or empty list.
 
     When *af_center* is provided, crops around that point before running
     YOLO so small/distant birds get a much higher effective resolution.
     Falls back to full-frame detection when no AF data is available.
+
+    When *detector* is supplied (batch mode), reuse it; otherwise construct
+    one per call (single-image mode).
     """
     from ..detect.bird_detector import BirdDetector, ml_available
 
     if not ml_available():
         return []
 
-    from ..detect.device import resolve_device
+    if detector is None:
+        from ..detect.device import resolve_device
+
+        try:
+            dev = resolve_device(cfg.device)
+        except Exception:
+            from ..detect.device import DeviceConfig
+            dev = DeviceConfig(device="cpu", half=False)
+
+        if dev.gpu_name:
+            log.info("detection device: %s (half=%s)", dev.gpu_name, dev.half)
+
+        try:
+            detector = BirdDetector(
+                model=cfg.model, device=dev.device, imgsz=cfg.imgsz,
+                conf=cfg.conf, half=dev.half,
+            )
+        except Exception as exc:
+            log.warning("model load failed: %s", exc)
+            notes.append("model load failed; falling back to af-first")
+            return []
 
     try:
-        dev = resolve_device(cfg.device)
-    except Exception:
-        from ..detect.device import DeviceConfig
-        dev = DeviceConfig(device="cpu", half=False)
-
-    if dev.gpu_name:
-        log.info("detection device: %s (half=%s)", dev.gpu_name, dev.half)
-
-    try:
-        detector = BirdDetector(
-            model=cfg.model, device=dev.device, imgsz=cfg.imgsz,
-            conf=cfg.conf, half=dev.half,
-        )
         if af_center is not None:
             dets = detector.detect_around(
                 rgb, af_center, crop_half=cfg.detection_crop,
@@ -186,18 +197,25 @@ def _run_detection(
 
         return detector.detect(rgb)
     except Exception as exc:
-        log.warning("model load/inference failed: %s", exc)
-        notes.append("model load failed; falling back to af-first")
+        log.warning("model inference failed: %s", exc)
+        notes.append("model inference failed; falling back to af-first")
         return []
 
 
-def check_focus(path: Path, cfg: Config) -> FocusResult:
+def check_focus(
+    path: Path, cfg: Config, *, detector: Any = None
+) -> FocusResult:
     """Run the focus check on a single RAW file.
 
     Pipeline ordering (issue 8a): we read EXIF *before* decoding the RAW.
     EXIF is cheap and fails fast (e.g. missing exiftool binary -> exit 4);
     RAW decode is the expensive step. Reordering means a user with a
     broken exiftool install no longer waits ~10s for an inevitable failure.
+
+    ``detector`` is an optional pre-built ``BirdDetector`` instance. When the
+    batch pipeline calls ``check_focus`` it passes a single shared detector so
+    the YOLO model is loaded exactly once per run. Single-image callers leave
+    it None and one is built on demand.
     """
     path = Path(path)
     notes: list[str] = []
@@ -231,7 +249,87 @@ def check_focus(path: Path, cfg: Config) -> FocusResult:
     # For hybrid/detector-always without AF, we still need to decode for
     # detection. For af-first with AF, we need pixels for sharpness.
     decoded = decode_raw(path)
-    rgb = decoded.rgb
+    return _check_focus_with_payload(
+        path,
+        rgb=decoded.rgb,
+        exif=exif,
+        cfg=cfg,
+        af=af,
+        notes=notes,
+        strategy=strategy,
+        needs_detector=needs_detector,
+        detector=detector,
+    )
+
+
+def check_focus_with_payload(
+    path: Path,
+    rgb: np.ndarray,
+    exif: dict[str, Any],
+    cfg: Config,
+    *,
+    detector: Any = None,
+) -> FocusResult:
+    """Public entry point for the batch pipeline.
+
+    Mirrors ``check_focus`` but accepts an already-decoded ``rgb`` and ``exif``
+    so the batch's worker pool can do RAW decode + EXIF read in subprocesses
+    without re-importing this module's detection stack.
+    """
+    path = Path(path)
+    notes: list[str] = []
+
+    if cfg.af_trust == "cross-check":
+        notes.append(
+            "af_trust=cross-check requested; degraded to trust "
+            "(no detector in phase 1)"
+        )
+
+    af = extract_af_point(exif)
+
+    strategy = cfg.strategy
+    needs_detector = strategy in ("hybrid", "detector-always")
+    if needs_detector:
+        from ..detect.bird_detector import ml_available
+        if not ml_available():
+            notes.append("ml extra not installed; falling back to af-first")
+            strategy = "af-first"
+            needs_detector = False
+
+    if strategy == "af-first" and af is None:
+        return _build_no_af_result(path, exif, notes)
+
+    return _check_focus_with_payload(
+        path,
+        rgb=rgb,
+        exif=exif,
+        cfg=cfg,
+        af=af,
+        notes=notes,
+        strategy=strategy,
+        needs_detector=needs_detector,
+        detector=detector,
+    )
+
+
+def _check_focus_with_payload(
+    path: Path,
+    *,
+    rgb: np.ndarray,
+    exif: dict[str, Any],
+    cfg: Config,
+    af: AFPoint | None,
+    notes: list[str],
+    strategy: str,
+    needs_detector: bool,
+    detector: Any = None,
+) -> FocusResult:
+    """Run the sharpness + detection + verdict stages on a pre-decoded payload.
+
+    Split out from ``check_focus`` so the batch pipeline can hand in already-
+    decoded RGB + EXIF (decoded once in a worker process) plus a shared
+    ``BirdDetector`` instance.
+    """
     h, w = rgb.shape[:2]
 
     if h < 512 or w < 512:
@@ -263,11 +361,15 @@ def check_focus(path: Path, cfg: Config) -> FocusResult:
     # Pass af_center so the detector can crop around it for better recall.
     detections: list = []
     if needs_detector:
-        detections = _run_detection(rgb, cfg, notes, af_center=af_center)
+        detections = _run_detection(
+            rgb, cfg, notes, af_center=af_center, detector=detector,
+        )
     elif strategy == "af-first" and af is not None:
         from ..detect.bird_detector import ml_available
         if ml_available():
-            detections = _run_detection(rgb, cfg, notes, af_center=af_center)
+            detections = _run_detection(
+                rgb, cfg, notes, af_center=af_center, detector=detector,
+            )
 
     # Compute the full-frame Laplacian once (GPU when available); reused by
     # peak search, surround VoL, and global p95 below.
@@ -355,7 +457,7 @@ def check_focus(path: Path, cfg: Config) -> FocusResult:
         threshold_soft=cfg.threshold_soft,
     )
 
-    return FocusResult(
+    result = FocusResult(
         file=str(path.resolve()),
         verdict=verdict,
         focus_score=float(score),
@@ -376,3 +478,9 @@ def check_focus(path: Path, cfg: Config) -> FocusResult:
         detection_bbox=det_bbox,
         detection_confidence=det_conf,
     )
+    # Conservative crop / exposure suggestions (Phase 2). Silent for the
+    # common case; never includes deletion advice.
+    from ..suggest.engine import compute_suggestions
+
+    result.suggestions = compute_suggestions(result, rgb, cfg)
+    return result

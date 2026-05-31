@@ -4,3 +4,7 @@
 2026-05-16T16:02Z | iter 2 | coder: 8 fixes + 22 regression tests | tests: 119/119 pass | phase 1: DONE
 2026-05-31T03:00Z | phase 2 YOLO | spec: 26 criteria, 10 assumptions | analyst: done
 2026-05-31T03:30Z | phase 2 YOLO | iter 1 | coder: 4 new + 8 modified files, 36 new tests | tests: 156/156 pass | lint: clean (pre-existing only)
+2026-05-31T12:00Z | phase2-batch | analyst | spec written
+2026-05-31T13:48Z | phase2-batch | coder iter1 | 12 new + 6 modified files; 159/159 tests pass; lint clean on new modules
+2026-05-31T14:30Z | phase2-batch | tester iter1 | 226/227
+2026-05-31T15:30Z | phase2-batch | coder iter2 | 9 issues addressed: detector singleton (check_focus_with_payload + _build_detector); _DecodedPayloadIO removed; worker.py split out; --force clears CSV+DB+thumbs (sidecars intentionally left); fsync dropped from CSV; deterministic refill order in pool; CsvSchemaMismatch raised by resume+html; HTML json link now relative to out_dir; spec env var renamed to BIRDEYE_OUTPUT_FORMATS. Deferred (logged for analyst): symlinked-input cache miss; _cfg_to_dict Path-field unit test; no_af_data with bad exposure does not surface exposure hints. 227/227 tests pass. Lint clean on touched files.
