@@ -78,7 +78,30 @@ with `detection_crop=1024` (2048x2048 crop around AF point).
 - **Default config:** `model=yolov8l.pt`, `imgsz=1280`, `detection_crop=1024`
 - **Speed-sensitive / batch:** `--model yolov8s.pt` with `--imgsz 1280`
 - **Maximum recall:** `--model yolov8x.pt` with `--imgsz 1280`
-- **GPU (GTX 1080):** Use FP32 (Pascal has no tensor cores). CUDA inference should make
-  yolov8l viable for batch processing at ~0.5s/image.
 - **Future:** A fine-tuned bird-eye keypoint model (Phase 4) would outperform all stock
   models at this task, especially on dark/obscured subjects.
+
+## Device support matrix
+
+Auto-detected via `resolve_device("auto")`. Per-GPU precision is selected automatically.
+
+| Platform | Device string | Precision | Notes |
+|----------|--------------|-----------|-------|
+| NVIDIA GTX 1080 (Pascal, compute 6.1) | `cuda` | FP32 | No tensor cores; FP16 is 1/64th speed |
+| NVIDIA RTX 2070 (Turing, compute 7.5) | `cuda` | FP16 | Tensor cores available |
+| NVIDIA RTX 4070/4090 (Ada, compute 8.9) | `cuda` | FP16 | Excellent FP16 throughput |
+| Apple M4/M5 | `mps` | FP16 | Unified memory, no VRAM limits |
+| Intel Arc A770/A750 | `xpu` | FP16 | Via `torch.xpu` / IPEX |
+| Any (fallback) | `cpu` | FP32 | Works everywhere, ~10-20x slower |
+
+Precision auto-selection logic in `detect/device.py`:
+- NVIDIA: check `torch.cuda.get_device_capability()`. Compute >= 7.0 (Turing+) enables FP16.
+- MPS: always FP16 (Apple Silicon supports it natively).
+- XPU: always FP16 (Intel Arc supports it).
+- CPU: always FP32 (FP16 on CPU is slower than FP32).
+
+### Intel Arc notes
+
+Requires `intel_extension_for_pytorch` (IPEX) and a torch build with XPU support.
+Install via: `pip install intel-extension-for-pytorch` (check compatibility with your
+torch version). Ultralytics has experimental XPU support.

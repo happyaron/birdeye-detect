@@ -26,7 +26,7 @@ DEFAULT_CONFIG_PATH = Path("~/.config/birdeye/config.toml").expanduser()
 _SUPPORTED_STRATEGIES: tuple[str, ...] = ("af-first", "hybrid", "detector-always")
 _SUPPORTED_AF_TRUST: tuple[str, ...] = ("trust", "cross-check")
 _SUPPORTED_OUTPUT: tuple[str, ...] = ("pretty", "csv")
-_SUPPORTED_DEVICES: tuple[str, ...] = ("auto", "cuda", "mps", "cpu")
+_SUPPORTED_DEVICES: tuple[str, ...] = ("auto", "cuda", "mps", "xpu", "cpu")
 
 
 @dataclass(frozen=True)

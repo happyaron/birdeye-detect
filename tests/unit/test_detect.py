@@ -40,6 +40,7 @@ def _default_cfg(**overrides) -> Config:
         threshold_perfect=0.85,
         threshold_good=0.65,
         threshold_soft=0.40,
+        detection_crop=1024,
         device="auto",
         model="yolov8n.pt",
         imgsz=640,
@@ -192,8 +193,23 @@ def test_detector_bbox_coords():
 def test_resolve_device_auto_cuda(monkeypatch):
     mock_torch = MagicMock()
     mock_torch.cuda.is_available.return_value = True
+    mock_torch.cuda.get_device_capability.return_value = (8, 6)  # Ampere
+    mock_torch.cuda.get_device_name.return_value = "NVIDIA RTX 3070"
     monkeypatch.setitem(sys.modules, "torch", mock_torch)
-    assert resolve_device("auto") == "cuda"
+    result = resolve_device("auto")
+    assert result.device == "cuda"
+    assert result.half is True  # Ampere supports FP16
+
+
+def test_resolve_device_auto_cuda_pascal(monkeypatch):
+    mock_torch = MagicMock()
+    mock_torch.cuda.is_available.return_value = True
+    mock_torch.cuda.get_device_capability.return_value = (6, 1)  # Pascal
+    mock_torch.cuda.get_device_name.return_value = "NVIDIA GTX 1080"
+    monkeypatch.setitem(sys.modules, "torch", mock_torch)
+    result = resolve_device("auto")
+    assert result.device == "cuda"
+    assert result.half is False  # Pascal: no tensor cores
 
 
 def test_resolve_device_auto_mps(monkeypatch):
@@ -201,20 +217,39 @@ def test_resolve_device_auto_mps(monkeypatch):
     mock_torch.cuda.is_available.return_value = False
     mock_torch.backends.mps.is_available.return_value = True
     monkeypatch.setitem(sys.modules, "torch", mock_torch)
-    assert resolve_device("auto") == "mps"
+    result = resolve_device("auto")
+    assert result.device == "mps"
+    assert result.half is True
+
+
+def test_resolve_device_auto_xpu(monkeypatch):
+    mock_torch = MagicMock()
+    mock_torch.cuda.is_available.return_value = False
+    mock_torch.backends.mps.is_available.return_value = False
+    mock_torch.xpu.is_available.return_value = True
+    mock_torch.xpu.get_device_name.return_value = "Intel Arc A770"
+    monkeypatch.setitem(sys.modules, "torch", mock_torch)
+    result = resolve_device("auto")
+    assert result.device == "xpu"
+    assert result.half is True
 
 
 def test_resolve_device_auto_cpu(monkeypatch):
     mock_torch = MagicMock()
     mock_torch.cuda.is_available.return_value = False
     mock_torch.backends.mps.is_available.return_value = False
+    del mock_torch.xpu  # no XPU support
     monkeypatch.setitem(sys.modules, "torch", mock_torch)
-    assert resolve_device("auto") == "cpu"
+    result = resolve_device("auto")
+    assert result.device == "cpu"
+    assert result.half is False
 
 
 def test_resolve_device_auto_no_torch(monkeypatch):
     monkeypatch.setitem(sys.modules, "torch", None)
-    assert resolve_device("auto") == "cpu"
+    result = resolve_device("auto")
+    assert result.device == "cpu"
+    assert result.half is False
 
 
 # ---------------------------------------------------------------------------
@@ -222,9 +257,14 @@ def test_resolve_device_auto_no_torch(monkeypatch):
 # ---------------------------------------------------------------------------
 
 def test_resolve_device_explicit_valid():
-    assert resolve_device("cuda") == "cuda"
-    assert resolve_device("mps") == "mps"
-    assert resolve_device("cpu") == "cpu"
+    assert resolve_device("cpu").device == "cpu"
+    assert resolve_device("cpu").half is False
+
+
+def test_resolve_device_explicit_xpu():
+    result = resolve_device("xpu")
+    assert result.device == "xpu"
+    assert result.half is True
 
 
 def test_resolve_device_explicit_invalid():

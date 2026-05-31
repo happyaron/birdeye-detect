@@ -158,13 +158,18 @@ def _run_detection(
     from ..detect.device import resolve_device
 
     try:
-        device = resolve_device(cfg.device)
+        dev = resolve_device(cfg.device)
     except Exception:
-        device = "cpu"
+        from ..detect.device import DeviceConfig
+        dev = DeviceConfig(device="cpu", half=False)
+
+    if dev.gpu_name:
+        log.info("detection device: %s (half=%s)", dev.gpu_name, dev.half)
 
     try:
         detector = BirdDetector(
-            model=cfg.model, device=device, imgsz=cfg.imgsz, conf=cfg.conf
+            model=cfg.model, device=dev.device, imgsz=cfg.imgsz,
+            conf=cfg.conf, half=dev.half,
         )
         if af_center is not None:
             dets = detector.detect_around(

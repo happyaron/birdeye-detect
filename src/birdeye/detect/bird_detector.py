@@ -48,11 +48,13 @@ class BirdDetector:
         device: str = "cpu",
         imgsz: int = 640,
         conf: float = 0.25,
+        half: bool = False,
     ) -> None:
         self._model_name = model
         self._device = device
         self._imgsz = imgsz
         self._conf = conf
+        self._half = half and device != "cpu"
         self._model = None  # lazy-loaded
 
     def detect(self, rgb: np.ndarray) -> list[Detection]:
@@ -71,6 +73,7 @@ class BirdDetector:
             device=self._device,
             imgsz=self._imgsz,
             conf=self._conf,
+            half=self._half,
             verbose=False,
         )
 
