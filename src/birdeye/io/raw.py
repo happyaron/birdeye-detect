@@ -103,6 +103,49 @@ def _extract_preview(raw_obj: object) -> bytes | None:
     return None
 
 
+def _postprocess_and_preview(raw_obj: object, identifier: str) -> RawDecoded:
+    """Shared postprocess + preview extraction. ``identifier`` is just used
+    in error messages ('path/to/file' or '<bytes>')."""
+    import rawpy
+
+    libraw_error = getattr(rawpy, "LibRawError", Exception)
+    try:
+        try:
+            rgb = raw_obj.postprocess(  # type: ignore[attr-defined]
+                output_bps=8, no_auto_bright=True, use_camera_wb=True
+            )
+        except libraw_error as exc:
+            raise RawDecodeError(
+                f"could not decode RAW {identifier}: {exc}"
+            ) from exc
+        except (OSError, ValueError) as exc:
+            raise RawDecodeError(
+                f"could not decode RAW {identifier}: {exc}"
+            ) from exc
+
+        if not isinstance(rgb, np.ndarray):
+            raise RawDecodeError(
+                f"unexpected RAW postprocess result type: {type(rgb).__name__}"
+            )
+        if rgb.ndim != 3 or rgb.shape[2] != 3:
+            raise RawDecodeError(
+                f"unexpected RAW image shape {rgb.shape}; expected (H, W, 3)"
+            )
+        if rgb.dtype != np.uint8:
+            rgb = rgb.astype(np.uint8, copy=False)
+
+        preview = _extract_preview(raw_obj)
+    finally:
+        close = getattr(raw_obj, "close", None)
+        if callable(close):
+            try:
+                close()
+            except Exception:  # noqa: BLE001
+                pass
+
+    return RawDecoded(rgb=rgb, preview_jpeg_bytes=preview)
+
+
 def decode_raw(path: Path) -> RawDecoded:
     """Decode a RAW file to an RGB uint8 ndarray plus optional preview.
 
@@ -131,34 +174,33 @@ def decode_raw(path: Path) -> RawDecoded:
     except (OSError, ValueError) as exc:
         raise RawDecodeError(f"could not decode RAW {path}: {exc}") from exc
 
+    return _postprocess_and_preview(raw_obj, str(path))
+
+
+def decode_raw_from_bytes(data: bytes | memoryview) -> RawDecoded:
+    """Decode an in-memory RAW payload (as produced by reading a CR3/ARW
+    fully into RAM in the I/O thread).
+
+    Produces a ``RawDecoded`` bit-identical to ``decode_raw`` because libraw
+    reads the same byte stream either way — file path vs file-like is just
+    a transport detail to the decoder.
+    """
+    if not data:
+        raise RawDecodeError("could not decode RAW: empty bytes")
     try:
-        try:
-            rgb = raw_obj.postprocess(
-                output_bps=8, no_auto_bright=True, use_camera_wb=True
-            )
-        except libraw_error as exc:
-            raise RawDecodeError(f"could not decode RAW {path}: {exc}") from exc
-        except (OSError, ValueError) as exc:
-            raise RawDecodeError(f"could not decode RAW {path}: {exc}") from exc
+        import rawpy
+    except ImportError as exc:
+        raise RawDecodeError(
+            "rawpy is not installed; cannot decode RAW files"
+        ) from exc
 
-        if not isinstance(rgb, np.ndarray):
-            raise RawDecodeError(
-                f"unexpected RAW postprocess result type: {type(rgb).__name__}"
-            )
-        if rgb.ndim != 3 or rgb.shape[2] != 3:
-            raise RawDecodeError(
-                f"unexpected RAW image shape {rgb.shape}; expected (H, W, 3)"
-            )
-        if rgb.dtype != np.uint8:
-            rgb = rgb.astype(np.uint8, copy=False)
+    libraw_error = getattr(rawpy, "LibRawError", Exception)
+    try:
+        # rawpy / libraw accept a file-like; BytesIO has no disk seek cost.
+        raw_obj = rawpy.imread(BytesIO(bytes(data)))
+    except libraw_error as exc:
+        raise RawDecodeError(f"could not decode RAW from bytes: {exc}") from exc
+    except (OSError, ValueError) as exc:
+        raise RawDecodeError(f"could not decode RAW from bytes: {exc}") from exc
 
-        preview = _extract_preview(raw_obj)
-    finally:
-        close = getattr(raw_obj, "close", None)
-        if callable(close):
-            try:
-                close()
-            except Exception:  # noqa: BLE001
-                pass
-
-    return RawDecoded(rgb=rgb, preview_jpeg_bytes=preview)
+    return _postprocess_and_preview(raw_obj, "<bytes>")

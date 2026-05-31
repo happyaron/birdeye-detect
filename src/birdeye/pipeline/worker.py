@@ -138,3 +138,164 @@ def worker_decode(file_str: str, shm_name: str | None = None) -> dict[str, Any]:
         }
 
     return {**base, "rgb": rgb}
+
+
+def worker_decode_from_shm(
+    file_str: str,
+    raw_shm_name: str,
+    raw_size: int,
+    rgb_shm_name: str,
+) -> dict[str, Any]:
+    """Decode RAW bytes from *raw_shm_name* into *rgb_shm_name*.
+
+    The reader thread (main process) already read the file into
+    *raw_shm_name* — this worker does NO disk I/O for the RAW bytes,
+    only the EXIF subprocess. That keeps the spinning HDD doing one
+    sequential read per file (in the reader) instead of N concurrent
+    seeky reads (one per worker).
+
+    Returns the same metadata dict shape as ``worker_decode`` with a
+    SHM-backed rgb, so the main pipeline doesn't need a separate handler.
+    """
+    from io import BytesIO
+    from multiprocessing import shared_memory
+
+    import numpy as np
+
+    from ..io.exif import read_exif
+    from ..io.raw import decode_raw_from_bytes
+
+    file_path = Path(file_str)
+    try:
+        st = file_path.stat()
+        mtime = int(st.st_mtime)
+        size = int(st.st_size)
+    except OSError as exc:
+        return {"file": file_str, "error": f"stat failed: {exc}", "error_kind": "stat"}
+
+    # EXIF still reads from the path (exiftool subprocess); the file
+    # should be hot in the kernel page cache because the reader thread
+    # just sequentially read it.
+    try:
+        exif = read_exif(file_path)
+    except ExifToolMissingError as exc:
+        return {
+            "file": file_str,
+            "mtime": mtime,
+            "size": size,
+            "error": str(exc),
+            "error_kind": "exiftool",
+        }
+    except Exception as exc:  # noqa: BLE001
+        return {
+            "file": file_str,
+            "mtime": mtime,
+            "size": size,
+            "error": f"exif read failed: {exc}",
+            "error_kind": "exif",
+        }
+
+    # Attach the raw bytes SHM region and snapshot the bytes. We must
+    # copy out because BytesIO/libraw want a contiguous bytes object —
+    # but this is a single ~30-80 MB memcpy at memory bandwidth (~5 ms)
+    # and frees the SHM region to be refilled by the reader for the
+    # next file as soon as we return.
+    try:
+        raw_shm = shared_memory.SharedMemory(name=raw_shm_name, create=False)
+    except (FileNotFoundError, OSError) as exc:
+        return {
+            "file": file_str,
+            "mtime": mtime,
+            "size": size,
+            "exif": exif,
+            "error": f"raw_shm attach failed: {exc}",
+            "error_kind": "shm",
+        }
+    try:
+        if raw_size > raw_shm.size:
+            return {
+                "file": file_str,
+                "mtime": mtime,
+                "size": size,
+                "exif": exif,
+                "error": (
+                    f"raw_size {raw_size} exceeds raw_shm size {raw_shm.size}"
+                ),
+                "error_kind": "shm",
+            }
+        raw_bytes = bytes(raw_shm.buf[:raw_size])
+    finally:
+        try:
+            raw_shm.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+    try:
+        decoded = decode_raw_from_bytes(raw_bytes)
+    except RawDecodeError as exc:
+        return {
+            "file": file_str,
+            "mtime": mtime,
+            "size": size,
+            "exif": exif,
+            "error": str(exc),
+            "error_kind": "raw_decode",
+        }
+    except Exception as exc:  # noqa: BLE001
+        return {
+            "file": file_str,
+            "mtime": mtime,
+            "size": size,
+            "exif": exif,
+            "error": f"raw decode failed: {exc}",
+            "error_kind": "raw_decode",
+        }
+
+    # Free the in-worker bytes buffer before we allocate more.
+    del raw_bytes
+    rgb = decoded.rgb
+
+    # Write into the rgb SHM region the main process pre-allocated for us.
+    try:
+        rgb_shm = shared_memory.SharedMemory(name=rgb_shm_name, create=False)
+    except (FileNotFoundError, OSError) as exc:
+        return {
+            "file": file_str,
+            "mtime": mtime,
+            "size": size,
+            "exif": exif,
+            "error": f"rgb_shm attach failed: {exc}",
+            "error_kind": "shm",
+        }
+    try:
+        nbytes = int(rgb.nbytes)
+        if nbytes > rgb_shm.size:
+            return {
+                "file": file_str,
+                "mtime": mtime,
+                "size": size,
+                "exif": exif,
+                "error": (
+                    f"rgb size {nbytes} exceeds rgb_shm region size {rgb_shm.size}"
+                ),
+                "error_kind": "shm",
+            }
+        target = np.ndarray(rgb.shape, dtype=rgb.dtype, buffer=rgb_shm.buf)
+        target[:] = rgb
+    finally:
+        try:
+            rgb_shm.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+    return {
+        "file": file_str,
+        "mtime": mtime,
+        "size": size,
+        "preview_jpeg_bytes": decoded.preview_jpeg_bytes,
+        "exif": exif,
+        "shm_name": rgb_shm_name,
+        "rgb_shape": tuple(int(x) for x in rgb.shape),
+        "rgb_dtype": str(rgb.dtype),
+        "rgb_nbytes": nbytes,
+    }

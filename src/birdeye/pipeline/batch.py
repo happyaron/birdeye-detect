@@ -55,10 +55,14 @@ from ..output.json_sidecar import write_sidecar
 from ..output.sqlite_store import config_to_json, init_db, record_run, upsert_result
 from . import discovery, resume
 from .io_hints import is_rotational, prefetch_file
+from .reader import READER_SENTINEL, reader_thread
 from .shm_pool import ShmPool
 from .worker import worker_decode as _worker_decode
+from .worker import worker_decode_from_shm as _worker_decode_from_shm
 
 import numpy as np
+import queue as _queue_mod
+import threading
 
 # Largest RGB payload we'll allocate per shared-memory region. Sized for
 # the largest sensor we currently support (Sony A1: 8640x5760x3 = 149 MB)
@@ -66,6 +70,12 @@ import numpy as np
 # regions = ~1.6 GB for the default 8-worker config; trivial against
 # typical 16–32 GB workstation RAM.
 _MAX_RGB_BYTES = 168 * 1024 * 1024  # 168 MB
+
+# Largest RAW file we'll buffer per raw_shm slot for the sequential-IO
+# reader path. Canon CR3 lossless RAW from R5/R7 is 30-50 MB; Sony A1
+# ARW similar. 80 MB covers them with comfortable slack. Files exceeding
+# this are skipped with a warning rather than crashing the batch.
+_MAX_RAW_BYTES = 80 * 1024 * 1024  # 80 MB
 
 log = logging.getLogger(__name__)
 
@@ -277,18 +287,12 @@ def run_batch(input_dir: Path, cfg: Config) -> int:
         file=sys.stderr,
     )
 
-    # Rotational-disk hint: parallel reads from a spinning HDD cause seek
-    # thrashing. Tell the user once at startup so they can re-run with
-    # fewer workers if they're disk-bound.
-    if todo:
-        rot = is_rotational(todo[0])
-        if rot and cfg.workers > 4:
-            print(
-                f"hint: {todo[0].parent} appears to be on a rotational HDD; "
-                f"--workers {cfg.workers} may cause seek thrashing. "
-                f"Try --workers 2 to 4 for faster throughput.",
-                file=sys.stderr,
-            )
+    # Rotational-disk hint is only meaningful for the default (non-seq-io)
+    # pipeline — there the per-worker reads cause seek thrashing. The
+    # sequential-IO pipeline below auto-activates on rotational disks and
+    # uses a single reader thread, so the "fewer workers" advice no longer
+    # applies. We surface the seq-io activation message instead, in
+    # _run_pooled_seq_io's INFO log.
 
     run_id = str(uuid.uuid4())
     run_ts = _utcnow_iso()
@@ -343,7 +347,20 @@ def run_batch(input_dir: Path, cfg: Config) -> int:
                 detector=detector,
             )
         else:
-            exit_code = _run_pooled(
+            # Auto-pick the sequential-IO pipeline on rotational disks.
+            # A single reader thread doing strict in-order reads collapses
+            # what would otherwise be 8 concurrent seek streams into one
+            # contiguous read pass.
+            use_seq_io = False
+            if todo:
+                rot = is_rotational(todo[0])
+                if rot:
+                    use_seq_io = True
+                    log.info(
+                        "rotational HDD detected; using sequential I/O pipeline"
+                    )
+            runner = _run_pooled_seq_io if use_seq_io else _run_pooled
+            exit_code = runner(
                 todo,
                 cfg,
                 csv_path,
@@ -948,6 +965,265 @@ def _run_pooled(
                 pool.shutdown(wait=False, cancel_futures=True)
     finally:
         shm_pool.close()
+
+    progress.close()
+    return EXIT_OK
+
+
+def _run_pooled_seq_io(
+    todo: list[Path],
+    cfg: Config,
+    csv_path: Path,
+    db_path: Path,
+    out_dir: Path,
+    *,
+    want_csv: bool,
+    want_html: bool,
+    want_json: bool,
+    want_sqlite: bool,
+    run_id: str,
+    run_ts: str,
+    counters: Counter[str],
+    thumb_used: set[str],
+    thumb_lookup: dict[str, str],
+    stop_requested: dict[str, bool],
+    detector: Any = None,
+) -> int:
+    """Sequential-IO variant of ``_run_pooled`` for rotational HDDs.
+
+    A single reader thread reads files in strict cursor order into a pool
+    of raw-bytes SHM regions. Decode workers consume those bytes via
+    ``rawpy.imread(BytesIO(...))`` — no per-worker disk I/O. The HDD sees
+    one read stream, jumping head-tax disappears, sequential throughput
+    can climb from ~40 MB/s seek-bound to ~150 MB/s.
+
+    The post-decode pipeline (YOLO + sharpness + writes) is identical to
+    ``_run_pooled``; only the file→worker dispatch differs.
+    """
+    in_flight_cap = cfg.workers + 2
+    in_flight_sharp_cap = 2
+    in_flight_write_cap = 2
+    progress = _make_progress(len(todo))
+
+    # Pending decode futures: maps the future to the cursor index, raw_shm
+    # name, and rgb_shm name (the raw_shm is released as soon as the
+    # decode completes; rgb_shm stays through sharpness then write).
+    pending: dict[Future, tuple[int, str, str]] = {}
+    sharp_pending: deque[tuple[Future, str]] = deque()
+    write_pending: deque[Future] = deque()
+
+    from ..core.check import precompute_detections
+
+    n_rgb_regions = in_flight_cap + in_flight_sharp_cap + 1
+    rgb_shm_pool = ShmPool(n_regions=n_rgb_regions, size_bytes=_MAX_RGB_BYTES)
+    # Raw-bytes pool: workers + 2 keeps the reader at most 2 files ahead
+    # of the decoders. Memory ≈ (workers + 2) × _MAX_RAW_BYTES.
+    n_raw_regions = cfg.workers + 2
+    raw_shm_pool = ShmPool(n_regions=n_raw_regions, size_bytes=_MAX_RAW_BYTES)
+
+    # Bounded queue between reader and main. Capacity matches the raw
+    # SHM pool so the reader never piles up behind itself.
+    ready_queue: _queue_mod.Queue = _queue_mod.Queue(maxsize=n_raw_regions + 1)
+    reader_stop = threading.Event()
+    reader = threading.Thread(
+        target=reader_thread,
+        args=(todo, ready_queue, raw_shm_pool, reader_stop),
+        name="birdeye-reader",
+        daemon=True,
+    )
+
+    def _drain_write_one() -> None:
+        if not write_pending:
+            return
+        wf = write_pending.popleft()
+        try:
+            wf.result()
+        except Exception as exc:  # noqa: BLE001
+            log.warning("write task failed: %s", exc)
+        progress.update(1)
+
+    def _drain_sharp_one(write_pool: ThreadPoolExecutor) -> None:
+        if not sharp_pending:
+            return
+        sf, rgb_shm_name = sharp_pending.popleft()
+        write_packet: dict[str, Any] | None = None
+        try:
+            write_packet = sf.result()
+        except Exception as exc:  # noqa: BLE001
+            log.warning("sharpness task failed: %s", exc)
+        rgb_shm_pool.release(rgb_shm_name)
+        if write_packet is None:
+            progress.update(1)
+            return
+        while len(write_pending) >= in_flight_write_cap:
+            _drain_write_one()
+        wf = write_pool.submit(
+            _run_writes,
+            write_packet,
+            cfg,
+            csv_path,
+            db_path,
+            want_csv=want_csv,
+            want_html=want_html,
+            want_json=want_json,
+            want_sqlite=want_sqlite,
+            run_id=run_id,
+            run_ts=run_ts,
+            counters=counters,
+            thumb_lookup=thumb_lookup,
+        )
+        write_pending.append(wf)
+
+    def _drain_one_decode(write_pool: ThreadPoolExecutor) -> None:
+        """Wait for one decode to finish, do post-decode processing
+        (release raw_shm, YOLO, submit sharpness)."""
+        done_set, _ = wait(pending, return_when=FIRST_COMPLETED, timeout=0.5)
+        if not done_set:
+            return
+        for fut in sorted(done_set, key=lambda f: pending[f][0]):
+            idx, raw_shm_name, rgb_shm_name = pending.pop(fut)
+            file_path = todo[idx]
+            # The worker has read raw_shm and is done with it.
+            raw_shm_pool.release(raw_shm_name)
+            try:
+                payload = fut.result()
+            except Exception as exc:  # noqa: BLE001
+                log.warning("worker crashed on %s: %s", file_path, exc)
+                rgb_shm_pool.release(rgb_shm_name)
+                counters["skipped"] += 1
+                progress.update(1)
+                continue
+
+            err = payload.get("error")
+            if err:
+                log.warning("skipping %s: %s", payload["file"], err)
+                rgb_shm_pool.release(rgb_shm_name)
+                counters["skipped"] += 1
+                progress.update(1)
+                continue
+
+            if "shm_name" not in payload:
+                log.warning("worker returned no shm_name for %s", file_path)
+                rgb_shm_pool.release(rgb_shm_name)
+                counters["skipped"] += 1
+                progress.update(1)
+                continue
+
+            try:
+                buf = rgb_shm_pool.buffer(payload["shm_name"])
+                rgb_view = np.ndarray(
+                    payload["rgb_shape"],
+                    dtype=np.dtype(payload["rgb_dtype"]),
+                    buffer=buf,
+                )
+                payload["rgb"] = rgb_view
+            except Exception as exc:  # noqa: BLE001
+                log.warning("shm view failed for %s: %s", file_path, exc)
+                rgb_shm_pool.release(rgb_shm_name)
+                counters["skipped"] += 1
+                progress.update(1)
+                continue
+
+            try:
+                precomp = precompute_detections(
+                    payload["rgb"], payload["exif"], cfg, detector=detector,
+                )
+            except Exception as exc:  # noqa: BLE001
+                log.warning("precompute failed for %s: %s", file_path, exc)
+                rgb_shm_pool.release(rgb_shm_name)
+                counters["skipped"] += 1
+                progress.update(1)
+                continue
+
+            while len(sharp_pending) >= in_flight_sharp_cap:
+                _drain_sharp_one(write_pool)
+
+            sf = sharp_pool.submit(
+                _run_sharpness_only,
+                payload,
+                cfg,
+                out_dir=out_dir,
+                want_html=want_html,
+                counters=counters,
+                thumb_used=thumb_used,
+                detector=detector,
+                precomputed=precomp,
+            )
+            sharp_pending.append((sf, rgb_shm_name))
+
+    ctx = get_context("spawn")
+    try:
+        reader.start()
+        with ProcessPoolExecutor(max_workers=cfg.workers, mp_context=ctx) as pool, \
+                ThreadPoolExecutor(max_workers=1) as sharp_pool, \
+                ThreadPoolExecutor(max_workers=1) as write_pool:
+            reader_done = False
+            while not reader_done or pending:
+                if stop_requested["flag"]:
+                    reader_stop.set()
+                    break
+
+                # Pull next ready file from the reader, but only if we
+                # have an rgb_shm slot AND room in the decode pool.
+                if not reader_done and len(pending) < in_flight_cap:
+                    try:
+                        item = ready_queue.get(timeout=0.5)
+                    except _queue_mod.Empty:
+                        item = None
+                    if item is READER_SENTINEL:
+                        reader_done = True
+                    elif item is not None:
+                        if item["error"] is not None:
+                            log.warning(
+                                "skipping %s: %s", item["path"], item["error"]
+                            )
+                            counters["skipped"] += 1
+                            progress.update(1)
+                        else:
+                            rgb_shm_name = rgb_shm_pool.acquire()
+                            fut = pool.submit(
+                                _worker_decode_from_shm,
+                                str(item["path"]),
+                                item["shm_name"],
+                                item["n_bytes"],
+                                rgb_shm_name,
+                            )
+                            pending[fut] = (
+                                item["cursor"],
+                                item["shm_name"],
+                                rgb_shm_name,
+                            )
+                elif pending:
+                    _drain_one_decode(write_pool)
+
+                # When pool is full, also drain one decode to make room.
+                if len(pending) >= in_flight_cap:
+                    _drain_one_decode(write_pool)
+
+            # Drain any remaining decodes.
+            while pending:
+                if stop_requested["flag"]:
+                    break
+                _drain_one_decode(write_pool)
+
+            while sharp_pending:
+                _drain_sharp_one(write_pool)
+            while write_pending:
+                _drain_write_one()
+
+            if stop_requested["flag"]:
+                pool.shutdown(wait=False, cancel_futures=True)
+    finally:
+        reader_stop.set()
+        # Drain any pending sentinel/items so the reader thread exits.
+        try:
+            while True:
+                ready_queue.get_nowait()
+        except _queue_mod.Empty:
+            pass
+        reader.join(timeout=5.0)
+        rgb_shm_pool.close()
+        raw_shm_pool.close()
 
     progress.close()
     return EXIT_OK
