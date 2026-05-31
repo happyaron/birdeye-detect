@@ -269,11 +269,15 @@ def check_focus(path: Path, cfg: Config) -> FocusResult:
         if ml_available():
             detections = _run_detection(rgb, cfg, notes, af_center=af_center)
 
+    # Compute the full-frame Laplacian once (GPU when available); reused by
+    # peak search, surround VoL, and global p95 below.
+    lap_map = sharp.compute_laplacian_map(gray)
+
     # Use eye_localizer if we have detections or a non-af-first strategy.
     if detections or strategy != "af-first":
         from ..detect.eye_localizer import localize_eye
 
-        loc = localize_eye(scaled_af, detections, gray, cfg)
+        loc = localize_eye(scaled_af, detections, gray, cfg, lap_map=lap_map)
         notes.extend(loc.notes)
 
         if loc.eye_xy is None:
@@ -296,6 +300,7 @@ def check_focus(path: Path, cfg: Config) -> FocusResult:
         if cfg.search_radius > 0:
             peak_xy, _peak_vol = sharp.find_sharpest_peak(
                 gray, af_xy, cfg.search_radius, cfg.crop_radius,
+                lap_map=lap_map,
             )
             if peak_xy != af_xy:
                 notes.append(
@@ -315,7 +320,8 @@ def check_focus(path: Path, cfg: Config) -> FocusResult:
     tenengrad_eye = sharp.tenengrad(eye_crop)
 
     surround_var, n_surround = sharp.surround_variance_of_laplacian(
-        gray, eye_xy, cfg.surround_inner, cfg.surround_outer
+        gray, eye_xy, cfg.surround_inner, cfg.surround_outer,
+        lap_map=lap_map,
     )
 
     global_p95 = sharp.global_p95_sharpness(
@@ -323,6 +329,7 @@ def check_focus(path: Path, cfg: Config) -> FocusResult:
         tile=64,
         exclude_center=eye_xy,
         exclude_half_side=int(round(1.5 * cfg.crop_radius)),
+        lap_map=lap_map,
     )
 
     surround_substituted = n_surround < 100

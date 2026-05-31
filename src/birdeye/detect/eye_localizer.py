@@ -70,6 +70,7 @@ def _search_in_bbox(
     seed_xy: tuple[int, int],
     bbox: tuple[int, int, int, int],
     cfg: Config,
+    lap_map: np.ndarray | None = None,
 ) -> tuple[int, int]:
     """Run peak search constrained to bbox. Returns the best eye coordinate."""
     h, w = gray.shape[:2]
@@ -83,7 +84,7 @@ def _search_in_bbox(
 
     peak_xy, _ = find_sharpest_peak(
         gray, seed_xy, cfg.search_radius, cfg.crop_radius,
-        bbox=clipped,
+        bbox=clipped, lap_map=lap_map,
     )
     return peak_xy
 
@@ -93,6 +94,7 @@ def localize_eye(
     detections: list[Detection],
     gray: np.ndarray,
     cfg: Config,
+    lap_map: np.ndarray | None = None,
 ) -> EyeLocalization:
     """Resolve the final eye coordinate from AF data and/or detections.
 
@@ -104,11 +106,11 @@ def localize_eye(
     frame_area = h * w
 
     if cfg.strategy == "af-first":
-        return _af_first(af_point, detections, gray, cfg, notes, frame_area)
+        return _af_first(af_point, detections, gray, cfg, notes, frame_area, lap_map)
     elif cfg.strategy == "hybrid":
-        return _hybrid(af_point, detections, gray, cfg, notes, frame_area)
+        return _hybrid(af_point, detections, gray, cfg, notes, frame_area, lap_map)
     elif cfg.strategy == "detector-always":
-        return _detector_always(af_point, detections, gray, cfg, notes, frame_area)
+        return _detector_always(af_point, detections, gray, cfg, notes, frame_area, lap_map)
 
     return EyeLocalization(eye_xy=None, source="unknown", detection=None, notes=notes)
 
@@ -120,6 +122,7 @@ def _af_first(
     cfg: Config,
     notes: list[str],
     frame_area: int,
+    lap_map: np.ndarray | None = None,
 ) -> EyeLocalization:
     if af_point is None:
         return EyeLocalization(
@@ -137,7 +140,9 @@ def _af_first(
             )
         bbox = det.bbox
         _add_bbox_notes(bbox, cfg, notes)
-        eye_xy = _search_in_bbox(gray, (af_point.x, af_point.y), bbox, cfg)
+        eye_xy = _search_in_bbox(
+            gray, (af_point.x, af_point.y), bbox, cfg, lap_map=lap_map,
+        )
         return EyeLocalization(
             eye_xy=eye_xy, source=source, detection=det, notes=notes
         )
@@ -157,6 +162,7 @@ def _hybrid(
     cfg: Config,
     notes: list[str],
     frame_area: int,
+    lap_map: np.ndarray | None = None,
 ) -> EyeLocalization:
     if not detections:
         notes.append("no bird detected; verdict set to no_detection")
@@ -194,7 +200,7 @@ def _hybrid(
         if _point_in_bbox(af_point.x, af_point.y, det.bbox):
             notes.append("af point confirmed inside detected bird region")
             eye_xy = _search_in_bbox(
-                gray, (af_point.x, af_point.y), bbox, cfg
+                gray, (af_point.x, af_point.y), bbox, cfg, lap_map=lap_map,
             )
             return EyeLocalization(
                 eye_xy=eye_xy, source="hybrid", detection=det, notes=notes
@@ -205,14 +211,14 @@ def _hybrid(
                 "using detector eye location"
             )
             seed = _bbox_center(bbox)
-            eye_xy = _search_in_bbox(gray, seed, bbox, cfg)
+            eye_xy = _search_in_bbox(gray, seed, bbox, cfg, lap_map=lap_map)
             return EyeLocalization(
                 eye_xy=eye_xy, source="detector", detection=det, notes=notes
             )
 
     # No AF, bird detected
     seed = _bbox_center(bbox)
-    eye_xy = _search_in_bbox(gray, seed, bbox, cfg)
+    eye_xy = _search_in_bbox(gray, seed, bbox, cfg, lap_map=lap_map)
     return EyeLocalization(
         eye_xy=eye_xy, source="detector", detection=det, notes=notes
     )
@@ -225,6 +231,7 @@ def _detector_always(
     cfg: Config,
     notes: list[str],
     frame_area: int,
+    lap_map: np.ndarray | None = None,
 ) -> EyeLocalization:
     if not detections:
         return EyeLocalization(
@@ -247,7 +254,7 @@ def _detector_always(
 
     _add_bbox_notes(bbox, cfg, notes)
     seed = _bbox_center(bbox)
-    eye_xy = _search_in_bbox(gray, seed, bbox, cfg)
+    eye_xy = _search_in_bbox(gray, seed, bbox, cfg, lap_map=lap_map)
     return EyeLocalization(
         eye_xy=eye_xy, source="detector", detection=det, notes=notes
     )
