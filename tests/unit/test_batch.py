@@ -631,7 +631,7 @@ def test_c23_html_rows_sorted_by_focus_score_ascending(tmp_path, clean_env, monk
     patcher = _BatchIOPatcher()
     patcher.install(monkeypatch)
 
-    def fake_check(path, rgb, exif, cfg, *, detector=None):
+    def fake_check(path, rgb, exif, cfg, *, detector=None, precomputed=None):
         s = scores[Path(path)]
         return _fake_focus_result(Path(path), verdict="good", score=s)
 
@@ -874,7 +874,7 @@ def test_c37_suggestions_propagate_to_csv_json_html(tmp_path, clean_env, monkeyp
     patcher = _BatchIOPatcher()
     patcher.install(monkeypatch)
 
-    def fake_check(path, rgb, exif, cfg, *, detector=None):
+    def fake_check(path, rgb, exif, cfg, *, detector=None, precomputed=None):
         return _fake_focus_result(
             Path(path),
             verdict="soft",
@@ -1148,7 +1148,7 @@ def test_process_payload_threads_detector(tmp_path, monkeypatch):
 
     seen: dict[str, Any] = {}
 
-    def fake_check(path, rgb, exif, cfg, *, detector=None):
+    def fake_check(path, rgb, exif, cfg, *, detector=None, precomputed=None):
         seen["detector"] = detector
         return _fake_focus_result(Path(path))
 

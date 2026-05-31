@@ -19,6 +19,7 @@ own numpy types internally.
 from __future__ import annotations
 
 import logging
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -262,21 +263,40 @@ def check_focus(
     )
 
 
-def check_focus_with_payload(
-    path: Path,
+@dataclass
+class PrecomputedDetection:
+    """Output of `precompute_detections`: everything the main thread
+    produces before handing the per-image work off to a sharpness thread.
+
+    Carries the strategy decision (which may differ from ``cfg.strategy``
+    when ML isn't installed and we fell back to af-first), the AF point
+    extracted from EXIF, and the YOLO detections themselves. The ``notes``
+    accumulated so far are also passed through so the downstream sharpness
+    stage can extend them.
+    """
+
+    af: AFPoint | None
+    detections: list
+    strategy: str
+    needs_detector: bool
+    notes: list[str]
+    no_af_data: bool  # True if we should short-circuit to no_af_data verdict
+
+
+def precompute_detections(
     rgb: np.ndarray,
     exif: dict[str, Any],
     cfg: Config,
     *,
     detector: Any = None,
-) -> FocusResult:
-    """Public entry point for the batch pipeline.
+) -> PrecomputedDetection:
+    """Run AF extraction + YOLO detection. Designed for the batch main thread.
 
-    Mirrors ``check_focus`` but accepts an already-decoded ``rgb`` and ``exif``
-    so the batch's worker pool can do RAW decode + EXIF read in subprocesses
-    without re-importing this module's detection stack.
+    All GPU work (YOLO) happens here, while a downstream worker can run the
+    CPU-bound sharpness + writes on a different thread. Returns enough
+    context (af, detections, notes) for ``check_focus_with_payload`` to
+    finish the per-image pipeline without re-running detection.
     """
-    path = Path(path)
     notes: list[str] = []
 
     if cfg.af_trust == "cross-check":
@@ -297,18 +317,77 @@ def check_focus_with_payload(
             needs_detector = False
 
     if strategy == "af-first" and af is None:
-        return _build_no_af_result(path, exif, notes)
+        return PrecomputedDetection(
+            af=None, detections=[], strategy=strategy,
+            needs_detector=False, notes=notes, no_af_data=True,
+        )
+
+    # Scale AF coords so the detector can crop around the right spot.
+    h, w = rgb.shape[:2]
+    af_center: tuple[int, int] | None = None
+    if af is not None:
+        eye_x, eye_y = _scale_af_to_image(af, image_h=h, image_w=w)
+        eye_x_c = int(np.clip(eye_x, 0, w - 1))
+        eye_y_c = int(np.clip(eye_y, 0, h - 1))
+        af_center = (eye_x_c, eye_y_c)
+
+    detections: list = []
+    if needs_detector:
+        detections = _run_detection(
+            rgb, cfg, notes, af_center=af_center, detector=detector,
+        )
+    elif strategy == "af-first" and af is not None:
+        from ..detect.bird_detector import ml_available
+        if ml_available():
+            detections = _run_detection(
+                rgb, cfg, notes, af_center=af_center, detector=detector,
+            )
+
+    return PrecomputedDetection(
+        af=af, detections=detections, strategy=strategy,
+        needs_detector=needs_detector, notes=notes, no_af_data=False,
+    )
+
+
+def check_focus_with_payload(
+    path: Path,
+    rgb: np.ndarray,
+    exif: dict[str, Any],
+    cfg: Config,
+    *,
+    detector: Any = None,
+    precomputed: PrecomputedDetection | None = None,
+) -> FocusResult:
+    """Public entry point for the batch pipeline.
+
+    Mirrors ``check_focus`` but accepts an already-decoded ``rgb`` and ``exif``
+    so the batch's worker pool can do RAW decode + EXIF read in subprocesses
+    without re-importing this module's detection stack.
+
+    When *precomputed* is provided, AF extraction + YOLO are skipped (the
+    caller already ran them, typically on a separate thread holding the GPU).
+    This lets the batch overlap GPU YOLO on image N with CPU sharpness on
+    image N-1.
+    """
+    path = Path(path)
+
+    if precomputed is None:
+        precomputed = precompute_detections(rgb, exif, cfg, detector=detector)
+
+    if precomputed.no_af_data:
+        return _build_no_af_result(path, exif, precomputed.notes)
 
     return _check_focus_with_payload(
         path,
         rgb=rgb,
         exif=exif,
         cfg=cfg,
-        af=af,
-        notes=notes,
-        strategy=strategy,
-        needs_detector=needs_detector,
+        af=precomputed.af,
+        notes=list(precomputed.notes),
+        strategy=precomputed.strategy,
+        needs_detector=precomputed.needs_detector,
         detector=detector,
+        detections=precomputed.detections,
     )
 
 
@@ -323,6 +402,7 @@ def _check_focus_with_payload(
     strategy: str,
     needs_detector: bool,
     detector: Any = None,
+    detections: list | None = None,
 ) -> FocusResult:
     """Run the sharpness + detection + verdict stages on a pre-decoded payload.
 
@@ -359,17 +439,20 @@ def _check_focus_with_payload(
 
     # Run detection if strategy needs it OR if af-first has AF + ML available.
     # Pass af_center so the detector can crop around it for better recall.
-    detections: list = []
-    if needs_detector:
-        detections = _run_detection(
-            rgb, cfg, notes, af_center=af_center, detector=detector,
-        )
-    elif strategy == "af-first" and af is not None:
-        from ..detect.bird_detector import ml_available
-        if ml_available():
+    # When the caller pre-computed detections (batch async pipeline), skip
+    # this entirely — the YOLO work already ran on a different thread.
+    if detections is None:
+        detections = []
+        if needs_detector:
             detections = _run_detection(
                 rgb, cfg, notes, af_center=af_center, detector=detector,
             )
+        elif strategy == "af-first" and af is not None:
+            from ..detect.bird_detector import ml_available
+            if ml_available():
+                detections = _run_detection(
+                    rgb, cfg, notes, af_center=af_center, detector=detector,
+                )
 
     # Compute the full-frame Laplacian once (GPU when available); reused by
     # peak search, surround VoL, and global p95 below.

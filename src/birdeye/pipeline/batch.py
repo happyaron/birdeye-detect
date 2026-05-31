@@ -24,7 +24,14 @@ import sys
 import time
 import uuid
 from collections import Counter
-from concurrent.futures import FIRST_COMPLETED, Future, ProcessPoolExecutor, wait
+from collections import deque
+from concurrent.futures import (
+    FIRST_COMPLETED,
+    Future,
+    ProcessPoolExecutor,
+    ThreadPoolExecutor,
+    wait,
+)
 from dataclasses import asdict
 from multiprocessing import get_context
 from pathlib import Path
@@ -69,12 +76,19 @@ def _process_payload(
     cfg: Config,
     *,
     detector: Any = None,
+    precomputed: Any = None,
 ) -> FocusResult | None:
     """Run the sharpness + detection + verdict stages on a decoded payload.
 
     Returns ``None`` on per-file failure. ``detector`` is the shared
     ``BirdDetector`` instance (or None when ML is not in use); reusing one
     instance across the batch is criterion 11's guarantee.
+
+    When *precomputed* (a ``PrecomputedDetection``) is passed in, the AF
+    extraction + YOLO inference have already run on the main thread; this
+    function only does the CPU-bound sharpness + verdict work. The async
+    pipeline uses this to overlap GPU YOLO on image N with CPU sharpness
+    on image N-1.
     """
     from ..core import check as check_mod
 
@@ -84,7 +98,7 @@ def _process_payload(
 
     try:
         return check_mod.check_focus_with_payload(
-            path, rgb, exif, cfg, detector=detector,
+            path, rgb, exif, cfg, detector=detector, precomputed=precomputed,
         )
     except UnsupportedCameraError as exc:
         log.warning("skipping %s: unsupported camera: %s", path, exc)
@@ -483,6 +497,7 @@ def _consume_payload(
     thumb_used: set[str],
     thumb_lookup: dict[str, str],
     detector: Any = None,
+    precomputed: Any = None,
 ) -> None:
     raw_path = Path(payload["file"])
     err = payload.get("error")
@@ -490,7 +505,9 @@ def _consume_payload(
         log.warning("skipping %s: %s", raw_path, err)
         counters["skipped"] += 1
         return
-    result = _process_payload(payload, cfg, detector=detector)
+    result = _process_payload(
+        payload, cfg, detector=detector, precomputed=precomputed,
+    )
     if result is None:
         counters["skipped"] += 1
         return
@@ -536,20 +553,46 @@ def _run_pooled(
     """Worker-pool path: spawn-method ``ProcessPoolExecutor`` with bounded
     in-flight cap = ``cfg.workers + 2``.
 
-    Submission is deterministic (lexicographic). Completion order from
-    ``concurrent.futures.wait`` is set-based and therefore unstable; we sort
-    each completed batch by the originally-submitted cursor index so the CSV
-    row order is reproducible across runs (issue 5).
+    The pipeline has three concurrent stages:
+
+    1. **Decode workers** (`ProcessPoolExecutor`): CPU-bound RAW decode +
+       EXIF in subprocesses. Lexicographic submission order.
+    2. **Main thread**: pulls completed payloads in submission order, runs
+       YOLO inference (which holds the GPU).
+    3. **Sharpness thread** (`ThreadPoolExecutor(max_workers=1)`): runs the
+       CPU-bound sharpness pipeline + CSV/JSON/SQLite/thumbnail writes.
+
+    Stages 2 and 3 overlap: while the GPU runs YOLO on image N, the CPU
+    sharpness thread runs on image N-1. A single sharpness thread keeps CSV
+    row order deterministic. ``in_flight_sharp_cap`` bounds the sharpness
+    queue so finished YOLO doesn't pile up memory if writes lag.
     """
     in_flight_cap = cfg.workers + 2
+    in_flight_sharp_cap = 2  # 1 running + 1 queued; tight to bound RAM
     progress = _make_progress(len(todo))
     cursor = 0
     # Future -> submitted cursor index; used for both the file lookup and
     # deterministic completion ordering.
     pending: dict[Future, int] = {}
+    sharp_pending: deque[Future] = deque()
+
+    from ..core.check import precompute_detections
+
+    def _drain_sharp_one() -> None:
+        """Block until the oldest sharpness future completes, then advance
+        the progress bar. Used to apply backpressure and at shutdown."""
+        if not sharp_pending:
+            return
+        sf = sharp_pending.popleft()
+        try:
+            sf.result()
+        except Exception as exc:  # noqa: BLE001
+            log.warning("sharpness/write task failed: %s", exc)
+        progress.update(1)
 
     ctx = get_context("spawn")
-    with ProcessPoolExecutor(max_workers=cfg.workers, mp_context=ctx) as pool:
+    with ProcessPoolExecutor(max_workers=cfg.workers, mp_context=ctx) as pool, \
+            ThreadPoolExecutor(max_workers=1) as sharp_pool:
         # prime the pool
         while cursor < len(todo) and len(pending) < in_flight_cap:
             f = todo[cursor]
@@ -575,7 +618,37 @@ def _run_pooled(
                     counters["skipped"] += 1
                     progress.update(1)
                     continue
-                _consume_payload(
+
+                # Main thread: AF extract + YOLO (holds GPU).
+                err = payload.get("error")
+                if err:
+                    log.warning("skipping %s: %s", payload["file"], err)
+                    counters["skipped"] += 1
+                    progress.update(1)
+                    continue
+
+                try:
+                    precomp = precompute_detections(
+                        payload["rgb"],
+                        payload["exif"],
+                        cfg,
+                        detector=detector,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("precompute failed for %s: %s", file_path, exc)
+                    counters["skipped"] += 1
+                    progress.update(1)
+                    continue
+
+                # Backpressure: bound the sharpness queue so RGB arrays
+                # don't pile up while writes catch up.
+                while len(sharp_pending) >= in_flight_sharp_cap:
+                    _drain_sharp_one()
+
+                # Sharpness thread: CPU work + writes. Single worker keeps
+                # CSV order deterministic (FIFO).
+                sf = sharp_pool.submit(
+                    _consume_payload,
                     payload,
                     cfg,
                     out_dir=out_dir,
@@ -591,8 +664,10 @@ def _run_pooled(
                     thumb_used=thumb_used,
                     thumb_lookup=thumb_lookup,
                     detector=detector,
+                    precomputed=precomp,
                 )
-                progress.update(1)
+                sharp_pending.append(sf)
+
                 # refill backpressure window
                 while cursor < len(todo) and len(pending) < in_flight_cap:
                     if stop_requested["flag"]:
@@ -601,6 +676,10 @@ def _run_pooled(
                     fut2 = pool.submit(_worker_decode, str(nf))
                     pending[fut2] = cursor
                     cursor += 1
+
+        # Drain remaining sharpness tasks before exiting.
+        while sharp_pending:
+            _drain_sharp_one()
 
         if stop_requested["flag"]:
             pool.shutdown(wait=False, cancel_futures=True)
