@@ -54,6 +54,7 @@ from ..output.html import render_report, thumbnail_name, write_thumbnail
 from ..output.json_sidecar import write_sidecar
 from ..output.sqlite_store import config_to_json, init_db, record_run, upsert_result
 from . import discovery, resume
+from .io_hints import is_rotational, prefetch_file
 from .worker import worker_decode as _worker_decode
 
 log = logging.getLogger(__name__)
@@ -265,6 +266,19 @@ def run_batch(input_dir: Path, cfg: Config) -> int:
         f"resuming: {len(done)} already done, {len(todo)} to process",
         file=sys.stderr,
     )
+
+    # Rotational-disk hint: parallel reads from a spinning HDD cause seek
+    # thrashing. Tell the user once at startup so they can re-run with
+    # fewer workers if they're disk-bound.
+    if todo:
+        rot = is_rotational(todo[0])
+        if rot and cfg.workers > 4:
+            print(
+                f"hint: {todo[0].parent} appears to be on a rotational HDD; "
+                f"--workers {cfg.workers} may cause seek thrashing. "
+                f"Try --workers 2 to 4 for faster throughput.",
+                file=sys.stderr,
+            )
 
     run_id = str(uuid.uuid4())
     run_ts = _utcnow_iso()
@@ -590,12 +604,24 @@ def _run_pooled(
             log.warning("sharpness/write task failed: %s", exc)
         progress.update(1)
 
+    # Prefetch lookahead: fadvise this many files ahead of the cursor so
+    # the kernel can readahead while workers spin up. On HDD this gives the
+    # I/O scheduler larger sequential reads (vs libraw's incremental seeks).
+    # Two ahead is conservative — enough to overlap pickle + worker startup
+    # without flooding the disk queue with parallel reads.
+    prefetch_lookahead = 2
+
+    def _prefetch_at(idx: int) -> None:
+        if 0 <= idx < len(todo):
+            prefetch_file(todo[idx])
+
     ctx = get_context("spawn")
     with ProcessPoolExecutor(max_workers=cfg.workers, mp_context=ctx) as pool, \
             ThreadPoolExecutor(max_workers=1) as sharp_pool:
         # prime the pool
         while cursor < len(todo) and len(pending) < in_flight_cap:
             f = todo[cursor]
+            _prefetch_at(cursor + prefetch_lookahead)
             fut = pool.submit(_worker_decode, str(f))
             pending[fut] = cursor
             cursor += 1
@@ -673,6 +699,7 @@ def _run_pooled(
                     if stop_requested["flag"]:
                         break
                     nf = todo[cursor]
+                    _prefetch_at(cursor + prefetch_lookahead)
                     fut2 = pool.submit(_worker_decode, str(nf))
                     pending[fut2] = cursor
                     cursor += 1
