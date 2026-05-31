@@ -1,0 +1,4 @@
+2026-05-16T07:27Z | iter 1 | spec: 25 criteria, 16 assumptions | analyst: done
+2026-05-16T08:12Z | iter 1 | coder: 14 files src/ + 3 tests + scaffold | smoke 7/7 pass | install: failed sandbox
+2026-05-16T08:22Z | iter 1 | review: 4 high + 4 med | tests: 97/97 pass, 25/25 criteria | dispatching fix iter 2
+2026-05-16T16:02Z | iter 2 | coder: 8 fixes + 22 regression tests | tests: 119/119 pass | phase 1: DONE

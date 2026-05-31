@@ -1,0 +1,282 @@
+"""Typer-based CLI: `birdeye check` and `birdeye config show`.
+
+This module is intentionally thin: it parses args, builds a `Config`, dispatches
+to `check_focus`, hands the result to a renderer, and maps known exceptions to
+documented exit codes. Stack traces stay off stdout/stderr unless `-vv`.
+"""
+
+from __future__ import annotations
+
+import logging
+import sys
+from pathlib import Path
+from typing import Optional
+
+import typer
+
+from . import __version__
+from .config import DEFAULT_CONFIG_PATH, Config, load
+from .core.check import check_focus
+from .errors import (
+    BirdeyeError,
+    ConfigError,
+    ExifToolMissingError,
+    RawDecodeError,
+    UnsupportedCameraError,
+)
+from .output.csv_writer import append_result
+from .output.pretty import render_result
+
+EXIT_OK = 0
+EXIT_USAGE = 2
+EXIT_RAW = 3
+EXIT_EXIFTOOL = 4
+EXIT_UNSUPPORTED = 5
+
+app = typer.Typer(
+    add_completion=False,
+    no_args_is_help=True,
+    help="birdeye — per-image bird-eye focus check (Phase 1).",
+)
+config_app = typer.Typer(help="Inspect resolved configuration.", no_args_is_help=True)
+app.add_typer(config_app, name="config")
+
+
+# Exposed so tests can patch this if needed.
+log = logging.getLogger("birdeye")
+
+
+def _version_callback(value: bool) -> None:
+    if value:
+        typer.echo(f"birdeye {__version__}")
+        raise typer.Exit()
+
+
+@app.callback()
+def _main(
+    version: Optional[bool] = typer.Option(
+        None,
+        "--version",
+        callback=_version_callback,
+        is_eager=True,
+        help="Show the version and exit.",
+    ),
+    verbose: int = typer.Option(
+        0,
+        "-v",
+        "--verbose",
+        count=True,
+        help="Increase logging verbosity (repeatable: -v INFO, -vv DEBUG).",
+    ),
+) -> None:
+    """Configure global logging from -v / -vv flags."""
+    level = logging.WARNING
+    if verbose == 1:
+        level = logging.INFO
+    elif verbose >= 2:
+        level = logging.DEBUG
+    logging.basicConfig(
+        level=level, stream=sys.stderr, format="%(levelname)s %(name)s: %(message)s"
+    )
+
+
+def _resolve_config_or_die(
+    cli_overrides: dict, config_path: Path | None
+) -> tuple[Config, dict[str, str]]:
+    try:
+        return load(cli_overrides=cli_overrides, config_path=config_path)
+    except ConfigError as exc:
+        typer.echo(f"config error: {exc}", err=True)
+        raise typer.Exit(EXIT_USAGE) from exc
+
+
+@app.command("check")
+def check_cmd(
+    file: Path = typer.Argument(..., help="RAW image to check (.CR3 / .ARW)."),
+    output: Optional[str] = typer.Option(
+        None,
+        "--output",
+        help="Output format: pretty (default) or csv.",
+    ),
+    out: Optional[Path] = typer.Option(
+        None, "--out", help="Destination CSV path (required when --output csv)."
+    ),
+    crop_radius: Optional[int] = typer.Option(
+        None, "--crop-radius", help="Half-side of square eye crop (px)."
+    ),
+    search_radius: Optional[int] = typer.Option(
+        None, "--search-radius", help="Search radius around AF point for sharpest peak (px, 0=disable)."
+    ),
+    surround_inner: Optional[int] = typer.Option(
+        None, "--surround-inner", help="Inner radius of surround annulus (px)."
+    ),
+    surround_outer: Optional[int] = typer.Option(
+        None, "--surround-outer", help="Outer radius of surround annulus (px)."
+    ),
+    af_trust: Optional[str] = typer.Option(
+        None,
+        "--af-trust",
+        help="trust | cross-check (cross-check degrades to trust in Phase 1).",
+    ),
+    strategy: Optional[str] = typer.Option(
+        None, "--strategy", help="Strategy (af-first only in Phase 1)."
+    ),
+    threshold_perfect: Optional[float] = typer.Option(
+        None, "--threshold-perfect", help="focus_score cutoff for verdict=perfect."
+    ),
+    threshold_good: Optional[float] = typer.Option(
+        None, "--threshold-good", help="focus_score cutoff for verdict=good."
+    ),
+    threshold_soft: Optional[float] = typer.Option(
+        None, "--threshold-soft", help="focus_score cutoff for verdict=soft."
+    ),
+    config: Optional[Path] = typer.Option(
+        None, "--config", help="Override path to config.toml."
+    ),
+) -> None:
+    """Check focus on a single RAW file and print or append a verdict."""
+
+    cli_overrides = {
+        "crop_radius": crop_radius,
+        "search_radius": search_radius,
+        "surround_inner": surround_inner,
+        "surround_outer": surround_outer,
+        "af_trust": af_trust,
+        "strategy": strategy,
+        "output": output,
+        "out": out,
+        "threshold_perfect": threshold_perfect,
+        "threshold_good": threshold_good,
+        "threshold_soft": threshold_soft,
+    }
+    cfg, _provenance = _resolve_config_or_die(cli_overrides, config)
+
+    # Flag-combination validation (cannot live in config.load because it's
+    # specifically a CLI-level constraint).
+    if cfg.output == "csv" and cfg.out is None:
+        typer.echo("error: --output csv requires --out PATH", err=True)
+        raise typer.Exit(EXIT_USAGE)
+    if cfg.out is not None and cfg.output != "csv":
+        typer.echo("error: --out requires --output csv", err=True)
+        raise typer.Exit(EXIT_USAGE)
+
+    if not file.exists():
+        typer.echo(f"error: file does not exist: {file}", err=True)
+        raise typer.Exit(EXIT_USAGE)
+    if not file.is_file():
+        typer.echo(f"error: not a regular file: {file}", err=True)
+        raise typer.Exit(EXIT_USAGE)
+
+    # Note: the `af_trust=cross-check` degrade note is appended to
+    # `result.notes` inside `check_focus`; the renderer (pretty) prints it
+    # and the CSV path re-echoes notes to stderr below, so we do NOT emit
+    # the note here — that produced duplicate prints in iteration 1.
+
+    try:
+        result = check_focus(file, cfg)
+    except RawDecodeError as exc:
+        typer.echo(f"error: could not decode RAW {file}: {exc}", err=True)
+        raise typer.Exit(EXIT_RAW) from exc
+    except ExifToolMissingError as exc:
+        typer.echo(
+            f"error: exiftool unavailable: {exc}", err=True
+        )
+        raise typer.Exit(EXIT_EXIFTOOL) from exc
+    except UnsupportedCameraError as exc:
+        typer.echo(f"error: unsupported camera: {exc}", err=True)
+        raise typer.Exit(EXIT_UNSUPPORTED) from exc
+    except BirdeyeError as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(EXIT_USAGE) from exc
+
+    if cfg.output == "csv":
+        assert cfg.out is not None  # validated above
+        try:
+            append_result(result, cfg.out)
+        except ConfigError as exc:
+            typer.echo(f"error: {exc}", err=True)
+            raise typer.Exit(EXIT_USAGE) from exc
+        # Emit notes (including the degraded-to-trust marker) to stderr so
+        # csv consumers see them out-of-band.
+        for note in result.notes:
+            typer.echo(f"note: {note}", err=True)
+    else:
+        render_result(result, sys.stdout)
+
+    raise typer.Exit(EXIT_OK)
+
+
+@config_app.command("show")
+def config_show_cmd(
+    config: Optional[Path] = typer.Option(
+        None, "--config", help="Override path to config.toml."
+    ),
+    af_trust: Optional[str] = typer.Option(
+        None, "--af-trust", help="Show effect of this CLI override."
+    ),
+) -> None:
+    """Print the resolved config (key, value, source) sorted by key."""
+
+    cli_overrides: dict = {"af_trust": af_trust}
+    cfg, provenance = _resolve_config_or_die(cli_overrides, config)
+
+    if cfg.af_trust == "cross-check":
+        typer.echo(
+            "note: af_trust=cross-check; degraded to trust "
+            "(no detector in phase 1)",
+            err=True,
+        )
+
+    rows: list[tuple[str, str, str]] = []
+    for key in sorted(provenance):
+        value = getattr(cfg, key)
+        rows.append((key, "" if value is None else str(value), provenance[key]))
+
+    key_w = max((len(r[0]) for r in rows), default=3)
+    val_w = max((len(r[1]) for r in rows), default=5)
+    src_w = max((len(r[2]) for r in rows), default=6)
+
+    header = f"{'key'.ljust(key_w)}  {'value'.ljust(val_w)}  {'source'.ljust(src_w)}"
+    typer.echo(header)
+    typer.echo("-" * len(header))
+    for k, v, s in rows:
+        typer.echo(f"{k.ljust(key_w)}  {v.ljust(val_w)}  {s.ljust(src_w)}")
+
+    typer.echo(f"\nconfig path: {config or DEFAULT_CONFIG_PATH}")
+    raise typer.Exit(EXIT_OK)
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Entry point usable from tests; returns the process exit code.
+
+    With ``standalone_mode=False`` Click returns the value passed to
+    ``typer.Exit`` rather than re-raising it, so we propagate that as the
+    process exit code. Click usage errors (e.g. unknown flag) are surfaced as
+    :class:`click.exceptions.UsageError` — map them to exit code 2.
+    """
+    import click
+
+    try:
+        rc = app(args=argv, standalone_mode=False)
+    except (click.exceptions.UsageError, click.exceptions.BadParameter) as exc:
+        # Unknown option / missing argument / similar -> exit 2.
+        # We intentionally do NOT catch the broader `click.ClickException`
+        # here (issue 8b) — that base class could wrap a downstream domain
+        # error whose own exit-code mapping (3/4/5) we want to preserve.
+        exc.show(file=sys.stderr)
+        return EXIT_USAGE
+    except typer.Exit as exc:
+        return int(exc.exit_code)
+    except SystemExit as exc:
+        code = exc.code
+        return int(code) if isinstance(code, int) else EXIT_USAGE
+
+    if rc is None:
+        return EXIT_OK
+    if isinstance(rc, int):
+        return rc
+    return EXIT_OK
+
+
+if __name__ == "__main__":  # pragma: no cover
+    sys.exit(main())

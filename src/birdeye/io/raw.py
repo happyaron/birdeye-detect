@@ -1,0 +1,149 @@
+"""RAW decoding via `rawpy`.
+
+Returns an `RGB uint8` ndarray of shape `(H, W, 3)` plus an optional embedded
+preview decoded the same way. All errors collapse to `RawDecodeError` so the
+CLI can map them to exit code 3.
+"""
+
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass
+from io import BytesIO
+from pathlib import Path
+
+import numpy as np
+
+from ..errors import RawDecodeError
+
+log = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class RawDecoded:
+    """Decoded RAW payload.
+
+    Attributes
+    ----------
+    rgb
+        Full-resolution image, `uint8`, shape `(H, W, 3)`, RGB channel order.
+    preview_jpeg_rgb
+        Embedded preview decoded to RGB `uint8`, or `None` if the RAW had no
+        preview.
+    """
+
+    rgb: np.ndarray
+    preview_jpeg_rgb: np.ndarray | None
+
+
+def _check_path(path: Path) -> None:
+    if not path.exists():
+        raise RawDecodeError(f"file does not exist: {path}")
+    if not path.is_file():
+        raise RawDecodeError(f"not a regular file: {path}")
+    try:
+        size = path.stat().st_size
+    except OSError as exc:
+        raise RawDecodeError(f"could not stat {path}: {exc}") from exc
+    if size == 0:
+        raise RawDecodeError(f"could not decode RAW: empty file: {path}")
+
+
+def _extract_preview(raw_obj: object) -> np.ndarray | None:
+    """Best-effort preview extraction. Returns RGB uint8 ndarray or None."""
+    try:
+        import rawpy  # noqa: F401  (only imported to access exception class)
+    except ImportError:
+        return None
+    try:
+        thumb = raw_obj.extract_thumb()  # type: ignore[attr-defined]
+    except Exception as exc:  # noqa: BLE001 — rawpy raises broad errors
+        log.debug("preview extraction failed: %s", exc)
+        return None
+    if thumb is None:
+        return None
+    fmt = getattr(thumb, "format", None)
+    data = getattr(thumb, "data", None)
+    if data is None:
+        return None
+    # rawpy.ThumbFormat: JPEG -> bytes; BITMAP -> ndarray already.
+    fmt_name = getattr(fmt, "name", str(fmt)).upper() if fmt is not None else ""
+    if "JPEG" in fmt_name or isinstance(data, (bytes, bytearray)):
+        try:
+            from PIL import Image
+        except ImportError:
+            return None
+        try:
+            img = Image.open(BytesIO(bytes(data))).convert("RGB")
+        except Exception as exc:  # noqa: BLE001
+            log.debug("preview JPEG decode failed: %s", exc)
+            return None
+        return np.asarray(img, dtype=np.uint8)
+    if isinstance(data, np.ndarray):
+        arr = data
+        if arr.dtype != np.uint8:
+            arr = arr.astype(np.uint8, copy=False)
+        if arr.ndim == 3 and arr.shape[2] >= 3:
+            return arr[..., :3].copy()
+    return None
+
+
+def decode_raw(path: Path) -> RawDecoded:
+    """Decode a RAW file to an RGB uint8 ndarray plus optional preview.
+
+    Raises
+    ------
+    RawDecodeError
+        For any failure (missing file, empty file, libraw error, unexpected
+        decoder output).
+    """
+    path = Path(path)
+    _check_path(path)
+
+    try:
+        import rawpy
+    except ImportError as exc:
+        raise RawDecodeError(
+            "rawpy is not installed; cannot decode RAW files"
+        ) from exc
+
+    libraw_error = getattr(rawpy, "LibRawError", Exception)
+
+    try:
+        raw_obj = rawpy.imread(str(path))
+    except libraw_error as exc:
+        raise RawDecodeError(f"could not decode RAW {path}: {exc}") from exc
+    except (OSError, ValueError) as exc:
+        raise RawDecodeError(f"could not decode RAW {path}: {exc}") from exc
+
+    try:
+        try:
+            rgb = raw_obj.postprocess(
+                output_bps=8, no_auto_bright=True, use_camera_wb=True
+            )
+        except libraw_error as exc:
+            raise RawDecodeError(f"could not decode RAW {path}: {exc}") from exc
+        except (OSError, ValueError) as exc:
+            raise RawDecodeError(f"could not decode RAW {path}: {exc}") from exc
+
+        if not isinstance(rgb, np.ndarray):
+            raise RawDecodeError(
+                f"unexpected RAW postprocess result type: {type(rgb).__name__}"
+            )
+        if rgb.ndim != 3 or rgb.shape[2] != 3:
+            raise RawDecodeError(
+                f"unexpected RAW image shape {rgb.shape}; expected (H, W, 3)"
+            )
+        if rgb.dtype != np.uint8:
+            rgb = rgb.astype(np.uint8, copy=False)
+
+        preview = _extract_preview(raw_obj)
+    finally:
+        close = getattr(raw_obj, "close", None)
+        if callable(close):
+            try:
+                close()
+            except Exception:  # noqa: BLE001
+                pass
+
+    return RawDecoded(rgb=rgb, preview_jpeg_rgb=preview)

@@ -1,0 +1,49 @@
+## Ground truth labels for example images
+## Source: /path/to/shoot/ (Canon CR3, 2023-12-12)
+## Verified by: human (2026-05-30)
+
+images:
+  4L3A7090:
+    verdict: keeper
+    eye_focus: sharp
+    notes: "Sparrow on ground in snow, facing camera. Clear pass case."
+
+  4L3A6854:
+    verdict: keeper
+    eye_focus: n/a
+    notes: "Small woodpecker on tree trunk, head inside treehole — no eye visible. Nice bokeh background."
+
+  4L3A0006:
+    verdict: keeper
+    eye_focus: soft
+    notes: "Goldcrest/kinglet in pine branches with pinecones, snowy. Partially obscured by branches, tricky AF."
+
+  4L3A0250:
+    verdict: keeper
+    eye_focus: acceptable-to-soft
+    notes: "Green woodpecker on tree trunk. Long distance, lens likely at limit."
+
+  4L3A8766:
+    verdict: keeper
+    eye_focus: tricky
+    notes: "Kingfisher among bare trees in snow. Distant/small in preview, full-size is a keeper."
+
+  4L3A9134:
+    verdict: keeper
+    eye_focus: acceptable-to-sharp
+    notes: "Bird on tree trunk. Looks softer in preview than it actually is."
+
+  4L3A9501:
+    verdict: keeper
+    eye_focus: acceptable-to-soft
+    notes: "Long-tailed tit on branch against grey sky. Eye in focus despite backlit/silhouette appearance."
+
+  4L3A9700:
+    verdict: keeper
+    eye_focus: sharp
+    notes: "Two long-tailed tits on snowy branch — one facing camera, one hanging. Close, sharp."
+
+  4L3A9900:
+    verdict: keeper
+    eye_focus: distant
+    notes: "Very small bird in branches against sky. Too distant but kept — rare session, crop candidate."

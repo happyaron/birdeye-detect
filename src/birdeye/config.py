@@ -1,0 +1,208 @@
+"""Config dataclass and precedence resolver.
+
+Precedence (highest to lowest): CLI > env (`BIRDEYE_*`) > TOML file > built-in
+default. `load()` returns the resolved `Config` plus a provenance map keyed by
+field name with values in `{"cli", "env", "file", "default"}`.
+"""
+
+from __future__ import annotations
+
+import os
+import tomllib
+from collections.abc import Iterable
+from dataclasses import dataclass, fields
+from pathlib import Path
+from typing import Any, Literal
+
+from .errors import ConfigError
+
+AFTrust = Literal["trust", "cross-check"]
+Strategy = Literal["af-first"]
+OutputFormat = Literal["pretty", "csv"]
+ProvenanceSource = Literal["cli", "env", "file", "default"]
+
+DEFAULT_CONFIG_PATH = Path("~/.config/birdeye/config.toml").expanduser()
+
+_SUPPORTED_STRATEGIES: tuple[str, ...] = ("af-first",)
+_SUPPORTED_AF_TRUST: tuple[str, ...] = ("trust", "cross-check")
+_SUPPORTED_OUTPUT: tuple[str, ...] = ("pretty", "csv")
+
+
+@dataclass(frozen=True)
+class Config:
+    """Resolved, validated user configuration."""
+
+    crop_radius: int = 64
+    search_radius: int = 384
+    surround_inner: int = 64
+    surround_outer: int = 192
+    af_trust: AFTrust = "trust"
+    strategy: Strategy = "af-first"
+    output: OutputFormat = "pretty"
+    out: Path | None = None
+    threshold_perfect: float = 0.85
+    threshold_good: float = 0.65
+    threshold_soft: float = 0.40
+
+
+# Map field name -> ENV var
+_ENV_KEYS: dict[str, str] = {
+    "crop_radius": "BIRDEYE_CROP_RADIUS",
+    "search_radius": "BIRDEYE_SEARCH_RADIUS",
+    "surround_inner": "BIRDEYE_SURROUND_INNER",
+    "surround_outer": "BIRDEYE_SURROUND_OUTER",
+    "af_trust": "BIRDEYE_AF_TRUST",
+    "strategy": "BIRDEYE_STRATEGY",
+    "output": "BIRDEYE_OUTPUT",
+    "out": "BIRDEYE_OUT",
+    "threshold_perfect": "BIRDEYE_THRESHOLD_PERFECT",
+    "threshold_good": "BIRDEYE_THRESHOLD_GOOD",
+    "threshold_soft": "BIRDEYE_THRESHOLD_SOFT",
+}
+
+
+def _field_names() -> tuple[str, ...]:
+    return tuple(f.name for f in fields(Config))
+
+
+def _coerce(name: str, raw: Any) -> Any:
+    """Coerce a raw string (from env or TOML) to the field's runtime type."""
+    if name in {"crop_radius", "surround_inner", "surround_outer"}:
+        try:
+            value = int(raw)
+        except (TypeError, ValueError) as exc:
+            raise ConfigError(f"{name!r} must be an integer, got {raw!r}") from exc
+        if value <= 0:
+            raise ConfigError(f"{name!r} must be positive, got {value}")
+        return value
+    if name in {"threshold_perfect", "threshold_good", "threshold_soft"}:
+        try:
+            value = float(raw)
+        except (TypeError, ValueError) as exc:
+            raise ConfigError(f"{name!r} must be a float, got {raw!r}") from exc
+        if not 0.0 <= value <= 1.0:
+            raise ConfigError(f"{name!r} must be in [0.0, 1.0], got {value}")
+        return value
+    if name == "af_trust":
+        if raw not in _SUPPORTED_AF_TRUST:
+            raise ConfigError(
+                f"af_trust must be one of {_SUPPORTED_AF_TRUST}, got {raw!r}"
+            )
+        return raw
+    if name == "strategy":
+        if raw not in _SUPPORTED_STRATEGIES:
+            raise ConfigError(
+                f"strategy {raw!r} is not supported in Phase 1; "
+                f"only {_SUPPORTED_STRATEGIES} are available"
+            )
+        return raw
+    if name == "output":
+        if raw not in _SUPPORTED_OUTPUT:
+            raise ConfigError(
+                f"output must be one of {_SUPPORTED_OUTPUT}, got {raw!r}"
+            )
+        return raw
+    if name == "out":
+        if raw in (None, ""):
+            return None
+        return Path(str(raw)).expanduser()
+    raise ConfigError(f"unknown config field {name!r}")
+
+
+def _read_toml(path: Path) -> dict[str, Any]:
+    try:
+        data = path.read_bytes()
+    except FileNotFoundError:
+        return {}
+    except OSError as exc:
+        raise ConfigError(f"could not read config file {path}: {exc}") from exc
+    try:
+        parsed = tomllib.loads(data.decode("utf-8"))
+    except (tomllib.TOMLDecodeError, UnicodeDecodeError) as exc:
+        raise ConfigError(f"malformed TOML in {path}: {exc}") from exc
+    if not isinstance(parsed, dict):
+        raise ConfigError(f"config file {path} did not parse to a table")
+    return parsed
+
+
+def _warn_unknown_keys(
+    file_data: dict[str, Any], known: Iterable[str], logger: Any
+) -> None:
+    unknown = sorted(set(file_data) - set(known))
+    if unknown:
+        logger.warning(
+            "ignoring unknown config keys: %s", ", ".join(unknown)
+        )
+
+
+def load(
+    cli_overrides: dict[str, Any] | None = None,
+    config_path: Path | None = None,
+    env: dict[str, str] | None = None,
+    logger: Any | None = None,
+) -> tuple[Config, dict[str, ProvenanceSource]]:
+    """Resolve config from defaults, file, env, and CLI in that order.
+
+    Parameters
+    ----------
+    cli_overrides
+        Mapping of field name -> raw CLI value, only for fields the user
+        actually set on the command line. `None`/missing fields fall through.
+    config_path
+        TOML config path. `None` uses `~/.config/birdeye/config.toml` if it
+        exists; missing file is fine, malformed file raises `ConfigError`.
+    env
+        Override of `os.environ`, used in tests.
+    logger
+        `logging.Logger`-like sink for the "unknown keys" warning. Defaults to
+        a module-local logger.
+    """
+    import logging
+
+    log = logger if logger is not None else logging.getLogger(__name__)
+    cli_overrides = dict(cli_overrides or {})
+    env = dict(env if env is not None else os.environ)
+
+    path = config_path if config_path is not None else DEFAULT_CONFIG_PATH
+    file_data: dict[str, Any] = _read_toml(path) if path.exists() else {}
+    _warn_unknown_keys(file_data, _field_names(), log)
+
+    resolved: dict[str, Any] = {}
+    provenance: dict[str, ProvenanceSource] = {}
+
+    for name in _field_names():
+        if name in cli_overrides and cli_overrides[name] is not None:
+            resolved[name] = _coerce(name, cli_overrides[name])
+            provenance[name] = "cli"
+            continue
+        env_key = _ENV_KEYS.get(name)
+        if env_key and env.get(env_key) not in (None, ""):
+            resolved[name] = _coerce(name, env[env_key])
+            provenance[name] = "env"
+            continue
+        if name in file_data:
+            resolved[name] = _coerce(name, file_data[name])
+            provenance[name] = "file"
+            continue
+        # default from the dataclass
+        default_field = next(f for f in fields(Config) if f.name == name)
+        resolved[name] = default_field.default
+        provenance[name] = "default"
+
+    cfg = Config(**resolved)
+    _validate(cfg)
+    return cfg, provenance
+
+
+def _validate(cfg: Config) -> None:
+    if cfg.surround_outer <= cfg.surround_inner:
+        raise ConfigError(
+            "surround_outer must be greater than surround_inner "
+            f"(got inner={cfg.surround_inner}, outer={cfg.surround_outer})"
+        )
+    thresholds = (cfg.threshold_soft, cfg.threshold_good, cfg.threshold_perfect)
+    if not (thresholds[0] < thresholds[1] < thresholds[2]):
+        raise ConfigError(
+            "thresholds must satisfy soft < good < perfect "
+            f"(got soft={thresholds[0]}, good={thresholds[1]}, perfect={thresholds[2]})"
+        )
