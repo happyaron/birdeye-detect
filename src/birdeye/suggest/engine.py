@@ -21,7 +21,10 @@ _FORBIDDEN_TOKEN = "delete"
 
 
 def compute_suggestions(
-    result: FocusResult, rgb: np.ndarray, cfg: Config
+    result: FocusResult,
+    rgb: np.ndarray,
+    cfg: Config,
+    gray: np.ndarray | None = None,
 ) -> list[str]:
     """Run the crop and exposure heuristics; return the merged list.
 
@@ -50,7 +53,11 @@ def compute_suggestions(
             cfg=cfg,
         )
     )
-    out.extend(exposure_suggestions(rgb=rgb, eye_xy=result.eye_location, cfg=cfg))
+    out.extend(
+        exposure_suggestions(
+            rgb=rgb, eye_xy=result.eye_location, cfg=cfg, gray=gray,
+        )
+    )
 
     # Hard guard: never surface deletion advice.
     safe: list[str] = []

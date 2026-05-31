@@ -482,5 +482,5 @@ def _check_focus_with_payload(
     # common case; never includes deletion advice.
     from ..suggest.engine import compute_suggestions
 
-    result.suggestions = compute_suggestions(result, rgb, cfg)
+    result.suggestions = compute_suggestions(result, rgb, cfg, gray=gray)
     return result
