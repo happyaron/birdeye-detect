@@ -61,3 +61,7 @@ provenance for every configurable field.
 - [`docs/PLATFORM-TESTING.md`](docs/PLATFORM-TESTING.md) — building the artifact and running it on Windows 11 (NVIDIA) and Apple Silicon, plus the platform-specific risks.
 
 Pick this up in a future session by reading `DESIGN.md` first.
+
+## License
+
+Apache License 2.0 — see [`LICENSE`](LICENSE).
