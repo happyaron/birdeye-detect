@@ -177,13 +177,13 @@ def decode_raw(path: Path) -> RawDecoded:
     return _postprocess_and_preview(raw_obj, str(path))
 
 
-def decode_raw_from_bytes(data: bytes | memoryview) -> RawDecoded:
-    """Decode an in-memory RAW payload (as produced by reading a CR3/ARW
-    fully into RAM in the I/O thread).
+def _open_raw_from_bytes(data: bytes | memoryview) -> object:
+    """Open the RAW bytes into a ``rawpy.RawPy`` without postprocessing.
 
-    Produces a ``RawDecoded`` bit-identical to ``decode_raw`` because libraw
-    reads the same byte stream either way — file path vs file-like is just
-    a transport detail to the decoder.
+    Lets the worker extract EXIF / MakerNote data from the still-open
+    ``raw_obj`` (rawpy attrs ``.other`` / ``.lens`` / ``.sizes`` go away
+    after postprocess + close) before handing off to
+    ``_postprocess_and_preview`` for the heavy work.
     """
     if not data:
         raise RawDecodeError("could not decode RAW: empty bytes")
@@ -196,11 +196,20 @@ def decode_raw_from_bytes(data: bytes | memoryview) -> RawDecoded:
 
     libraw_error = getattr(rawpy, "LibRawError", Exception)
     try:
-        # rawpy / libraw accept a file-like; BytesIO has no disk seek cost.
-        raw_obj = rawpy.imread(BytesIO(bytes(data)))
+        return rawpy.imread(BytesIO(bytes(data)))
     except libraw_error as exc:
         raise RawDecodeError(f"could not decode RAW from bytes: {exc}") from exc
     except (OSError, ValueError) as exc:
         raise RawDecodeError(f"could not decode RAW from bytes: {exc}") from exc
 
+
+def decode_raw_from_bytes(data: bytes | memoryview) -> RawDecoded:
+    """Decode an in-memory RAW payload (as produced by reading a CR3/ARW
+    fully into RAM in the I/O thread).
+
+    Produces a ``RawDecoded`` bit-identical to ``decode_raw`` because libraw
+    reads the same byte stream either way — file path vs file-like is just
+    a transport detail to the decoder.
+    """
+    raw_obj = _open_raw_from_bytes(data)
     return _postprocess_and_preview(raw_obj, "<bytes>")
