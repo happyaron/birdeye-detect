@@ -443,19 +443,37 @@ def config_show_cmd(
     raise typer.Exit(EXIT_OK)
 
 
+def _click_exceptions():
+    """Return the click ``exceptions`` module that typer actually raises from.
+
+    typer >= 0.27 vendors its Click fork as ``typer._click`` and dropped the
+    dependency on the standalone package. On such an install ``import click``
+    either fails outright or — if click is present for unrelated reasons —
+    hands back classes typer never raises, so the usage-error branch below
+    would silently stop mapping to exit code 2. Ask typer first, fall back to
+    standalone click for typer <= 0.26.
+    """
+    try:
+        from typer import _click
+    except ImportError:
+        import click
+        return click.exceptions
+    return _click.exceptions
+
+
 def main(argv: list[str] | None = None) -> int:
     """Entry point usable from tests; returns the process exit code.
 
     With ``standalone_mode=False`` Click returns the value passed to
     ``typer.Exit`` rather than re-raising it, so we propagate that as the
     process exit code. Click usage errors (e.g. unknown flag) are surfaced as
-    :class:`click.exceptions.UsageError` — map them to exit code 2.
+    ``UsageError`` — map them to exit code 2.
     """
-    import click
+    click_exceptions = _click_exceptions()
 
     try:
         rc = app(args=argv, standalone_mode=False)
-    except (click.exceptions.UsageError, click.exceptions.BadParameter) as exc:
+    except (click_exceptions.UsageError, click_exceptions.BadParameter) as exc:
         # Unknown option / missing argument / similar -> exit 2.
         # We intentionally do NOT catch the broader `click.ClickException`
         # here (issue 8b) — that base class could wrap a downstream domain

@@ -46,6 +46,48 @@ READER_SENTINEL: dict[str, Any] = {"_sentinel": True}
 OVERSIZED_SENTINEL = "__OVERSIZED__"
 
 
+# Platform-portability shims. The reader is the only module that talks to
+# raw file descriptors, and three of the calls it wants are Unix-only:
+#
+#   os.O_CLOEXEC     — Unix only (harmless to drop; we close every fd in a
+#                      finally block and never exec).
+#   os.O_BINARY      — Windows only, and MANDATORY there: without it the CRT
+#                      opens in text mode and silently mangles 0x1A / CRLF
+#                      inside RAW bytes.
+#   os.posix_fadvise — Linux only (absent on macOS *and* Windows).
+#   os.pread         — Unix only.
+#
+# Missing attributes raise AttributeError, which the surrounding
+# ``except OSError`` handlers do not catch, so probe up front rather than
+# guarding at each call site.
+_OPEN_FLAGS = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_BINARY", 0)
+_FADVISE = getattr(os, "posix_fadvise", None)
+_FADV_WILLNEED = getattr(os, "POSIX_FADV_WILLNEED", None)
+_PREAD = getattr(os, "pread", None)
+
+
+def _pread(fd: int, n: int, offset: int) -> bytes:
+    """Read *n* bytes at *offset* without disturbing the shared file offset.
+
+    Uses ``os.pread`` where available. The Windows fallback seeks and
+    reads on a private fd — equivalent here because each call site owns
+    its fd and no other thread shares it. Both paths may return short at
+    EOF; the caller checks the length.
+    """
+    if _PREAD is not None:
+        return _PREAD(fd, n, offset)
+    os.lseek(fd, offset, os.SEEK_SET)
+    chunks: list[bytes] = []
+    remaining = n
+    while remaining > 0:
+        chunk = os.read(fd, remaining)
+        if not chunk:  # EOF — caller treats a short read as an error.
+            break
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
+
+
 def _willneed(path: Path) -> None:
     """Tell the kernel to begin loading *path* into the page cache.
 
@@ -54,14 +96,20 @@ def _willneed(path: Path) -> None:
     with the tail of the current read instead of running them serially.
     Best-effort: any OSError is swallowed — the worst case is "no hint,
     falls back to default readahead".
+
+    No-op where ``posix_fadvise`` doesn't exist (macOS, Windows): there is
+    no hint to give, and opening the file just to close it again would be
+    pure cost.
     """
+    if _FADVISE is None or _FADV_WILLNEED is None:
+        return
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
+        fd = os.open(path, _OPEN_FLAGS)
     except OSError:
         return
     try:
         try:
-            os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_WILLNEED)
+            _FADVISE(fd, 0, 0, _FADV_WILLNEED)
         except OSError:
             pass
     finally:
@@ -153,13 +201,13 @@ def _read_preview_into_shm(
         return 0, 0, "empty file", sub, None
 
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
+        fd = os.open(path, _OPEN_FLAGS)
     except OSError as exc:
         return 0, 0, f"open failed: {exc}", sub, None
     sub["t_open_done"] = time.perf_counter()
     try:
         try:
-            head = os.pread(fd, max_head_bytes, 0)
+            head = _pread(fd, max_head_bytes, 0)
         except OSError as exc:
             return 0, 0, f"head read failed: {exc}", sub, None
         if not head:
@@ -181,7 +229,7 @@ def _read_preview_into_shm(
             return 0, 0, "shm slot too small for head+preview", sub, None
 
         try:
-            preview = os.pread(fd, loc.size, loc.offset)
+            preview = _pread(fd, loc.size, loc.offset)
         except OSError as exc:
             return 0, 0, f"preview read failed: {exc}", sub, None
         if len(preview) != loc.size:

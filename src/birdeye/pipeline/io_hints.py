@@ -31,13 +31,19 @@ def is_rotational(path: Path) -> bool | None:
     Linux-only; reads ``/sys/block/<dev>/queue/rotational``. ZFS / LVM /
     BTRFS / etc. report their underlying device unless layered too deeply.
     """
+    # os.major / os.minor are Unix-only (HAVE_DEVICE_MACROS); on Windows
+    # the attributes don't exist at all, so probe before calling.
+    os_major = getattr(os, "major", None)
+    os_minor = getattr(os, "minor", None)
+    if os_major is None or os_minor is None:
+        return None
     try:
         st = os.stat(path)
     except OSError:
         return None
     # Major/minor of the device this inode lives on.
-    major = os.major(st.st_dev)
-    minor = os.minor(st.st_dev)
+    major = os_major(st.st_dev)
+    minor = os_minor(st.st_dev)
     # Walk /sys/block to find the device name. Disk partitions live under
     # /sys/block/<dev>/<partN>; we want the parent disk.
     try:

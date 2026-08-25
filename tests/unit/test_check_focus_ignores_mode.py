@@ -11,7 +11,10 @@ Mode B is batch-only. The single-image path must:
 
 from __future__ import annotations
 
+import json
+import subprocess
 import sys
+import textwrap
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
@@ -85,24 +88,53 @@ def test_check_focus_with_mode_fast_matches_mode_full(
     assert asdict(res_fast) == asdict(res_full)
 
 
-def test_check_focus_does_not_import_mode_b_modules(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, clean_env  # noqa: ARG001
-) -> None:
-    """``cfg.mode="fast"`` must not drag the Mode B modules into the
-    single-image call graph."""
-    for name in _MODE_B_MODULES:
-        sys.modules.pop(name, None)
+_IMPORT_PROBE = textwrap.dedent(
+    r"""
+    import json, sys, types
+    from pathlib import Path
 
-    raw = tmp_path / "x.CR3"
+    import numpy as np
+
+    import birdeye.core.check as check_mod
+    from birdeye.af.types import AFPoint
+    from birdeye.config import load
+    from birdeye.io.raw import RawDecoded
+
+    raw = Path(sys.argv[1])
     raw.write_bytes(b"FAKERAW")
-    _install_check_io(
-        monkeypatch, _midtone_rgb(), {"Make": "Canon", "Model": "Canon EOS R5"}
+    rgb = np.random.default_rng(11).integers(
+        80, 180, size=(256, 256, 3), dtype=np.uint8
+    )
+    check_mod.decode_raw = lambda _p: RawDecoded(rgb=rgb, preview_jpeg_bytes=None)
+    check_mod.read_exif = lambda _p: {"Make": "Canon", "Model": "Canon EOS R5"}
+    check_mod.extract_af_point = lambda _e: AFPoint(
+        x=128, y=128, frame_w=256, frame_h=256, source="canon",
     )
 
-    cfg_fast, _ = load(cli_overrides={"workers": 1, "mode": "fast"}, env={})
-    check_mod.check_focus(raw, cfg_fast)
+    cfg, _ = load(cli_overrides={"workers": 1, "mode": "fast"}, env={})
+    check_mod.check_focus(raw, cfg)
+    print(json.dumps(sorted(m for m in sys.modules if m.startswith("birdeye"))))
+    """
+)
 
-    for name in _MODE_B_MODULES:
-        assert name not in sys.modules, (
-            f"single-image check_focus must not pull in {name}"
-        )
+
+def test_check_focus_does_not_import_mode_b_modules(tmp_path: Path) -> None:
+    """``cfg.mode="fast"`` must not drag the Mode B modules into the
+    single-image call graph.
+
+    Runs in a subprocess: checking ``sys.modules`` in-process would only
+    report what *this* session imported, and clearing entries to force a
+    clean read corrupts import state for every later test (a popped
+    submodule leaves a stale attribute on its parent package, so the next
+    ``from ..io.x import y`` builds a second module object).
+    """
+    script = tmp_path / "probe.py"
+    script.write_text(_IMPORT_PROBE)
+    proc = subprocess.run(
+        [sys.executable, str(script), str(tmp_path / "x.CR3")],
+        capture_output=True, text=True, timeout=120,
+    )
+    assert proc.returncode == 0, proc.stderr
+    imported = set(json.loads(proc.stdout.strip().splitlines()[-1]))
+    leaked = sorted(set(_MODE_B_MODULES) & imported)
+    assert not leaked, f"single-image check_focus must not pull in {leaked}"
