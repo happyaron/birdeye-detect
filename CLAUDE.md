@@ -7,6 +7,7 @@ Python CLI that scores bird-eye focus on Canon `.CR3` and Sony `.ARW` RAW files.
 - **`docs/DESIGN.md`** — architecture, design philosophy, key formulas, conventions. Read before non-trivial changes.
 - **`docs/ROADMAP.md`** — what's next, spec gaps, real-RAW validation checklist.
 - **`docs/IMPLEMENTATION.md`** — Phase 1 module-by-module notes (frozen at v0.1.0).
+- **`docs/PERFORMANCE.md`** — batch pipeline topology, `--profile-stages` instrumentation, bottleneck analysis, what didn't work (avoid the same dead ends), methodology gotchas. Read before any "make batch faster" branch.
 - **`.claude/specs/current.md`** — active phase spec.
 
 ## Building new features
