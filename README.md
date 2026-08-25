@@ -57,5 +57,7 @@ provenance for every configurable field.
 - [`docs/DESIGN.md`](docs/DESIGN.md) — design philosophy, key formulas, conventions, why decisions were made.
 - [`docs/IMPLEMENTATION.md`](docs/IMPLEMENTATION.md) — Phase 1 module-by-module notes, public API, test coverage, the 8 bugs caught in review and their fixes.
 - [`docs/ROADMAP.md`](docs/ROADMAP.md) — Phase 2 (batch + HTML + suggestions), Phase 3 (ML + hardware), spec gaps for the analyst, real-RAW validation checklist.
+- [`docs/PERFORMANCE.md`](docs/PERFORMANCE.md) — batch pipeline topology, `--profile-stages`, bottleneck analysis, and the optimizations that didn't work.
+- [`docs/PLATFORM-TESTING.md`](docs/PLATFORM-TESTING.md) — building the artifact and running it on Windows 11 (NVIDIA) and Apple Silicon, plus the platform-specific risks.
 
 Pick this up in a future session by reading `DESIGN.md` first.
