@@ -308,7 +308,7 @@ System dependency: `exiftool` binary on PATH (`apt install libimage-exiftool-per
 ## 9. Repo state
 
 ```
-/path/to/birdeye-detect/
+birdeye-detect/
 ├── .claude/
 │   ├── agents/          # 5-agent pipeline definitions
 │   └── specs/

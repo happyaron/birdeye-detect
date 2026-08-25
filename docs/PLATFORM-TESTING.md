@@ -101,7 +101,7 @@ birdeye config show   # `device  auto  default`
 
 ### 2.3 Windows-specific settings
 
-**UTF-8.** Your shoot directories have CJK names (`the-real-shoot`). Console
+**UTF-8.** If any of your shoot directories have non-ASCII names, console
 output handles them, but *redirecting* stdout to a file uses the legacy code
 page and raises `UnicodeEncodeError`. Set this in the session before any run
 whose output you plan to capture:

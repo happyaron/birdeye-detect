@@ -98,7 +98,7 @@ The worker passes `(head_bytes, preview_bytes)` into a function that:
 
 ### 5.1 CR3 (Canon R5; R7 assumed same)
 
-Verified directly on every CR3 in `/path/to/birdeye-detect/examples/raw/`. CR3 is ISOBMFF (MP4-like). Top-level layout is consistent across all 9 fixtures:
+Verified directly on every CR3 in `examples/raw/`. CR3 is ISOBMFF (MP4-like). Top-level layout is consistent across all 9 fixtures:
 
 ```
 ftyp     24 B
@@ -524,7 +524,7 @@ Ran the § 6.10 harness (spec § 13 step 12) on both fixture sets. Every file co
 | input set | files | substrate | recall | verdict agreement | focus_score \|Δ\| p50 / p90 / max |
 |---|---|---|---|---|---|
 | `examples/raw/` | 9 | 9 preview | 100% | **2 / 9 (22.2%)** | 0.259 / 0.269 / 0.277 |
-| 41-file sample of `the-real-shoot` (every 62nd frame of the 2503-file shoot) | 41 | 41 preview | 100% | **9 / 41 (22.0%)** | 0.192 / 0.293 / 0.331 |
+| 41-file sample of the user's real shoot (every 62nd frame of 2503) | 41 | 41 preview | 100% | **9 / 41 (22.0%)** | 0.192 / 0.293 / 0.331 |
 
 The disagreement is **systematic and one-directional**: Mode B scores *higher* on every disagreeing file. All 39 disagreements across both sets are `soft → good` or `soft → perfect`. Nothing moved down.
 
@@ -600,4 +600,4 @@ Skip markers reuse the existing `_has_real_deps()` pattern from `test_focus_scor
 9. Add ARW locator path. Mark TODO(sony-fixture). Ship.
 10. Add `validate_fast.py`. Run it on `examples/raw/`. Confirm 100% recall (§ 7.13). **This is the ship gate.**
 11. Add profile-stages stamps last.
-12. Sanity-run the harness on a small subset of the user's real shoot (`/path/to/shoot/`) and capture the score_substrate distribution + verdict agreement before declaring the feature done.
+12. Sanity-run the harness on a small subset of the user's real shoot and capture the score_substrate distribution + verdict agreement before declaring the feature done.
