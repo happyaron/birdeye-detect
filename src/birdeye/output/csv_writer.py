@@ -130,6 +130,8 @@ BATCH_COLUMNS: tuple[str, ...] = (
     "suggestions",
     "run_id",
     "run_ts",
+    "triage_skipped",
+    "score_substrate",
 )
 
 
@@ -199,6 +201,8 @@ def batch_row(
         _format_suggestions(result.suggestions),
         run_id,
         run_ts,
+        "true" if result.triage_skipped else "false",
+        result.score_substrate,
     ]
 
 

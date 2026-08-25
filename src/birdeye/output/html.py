@@ -125,6 +125,24 @@ tr.soft { background: #fffbe6; }
 tr.missed { background: #ffe6e6; }
 tr.no_af_data, tr.no_detection { background: #f4f4f4; }
 .suggestions { font-size: 0.9em; color: #444; }
+.triage-badge {
+  display: inline-block;
+  padding: 1px 6px;
+  margin-left: 6px;
+  border-radius: 3px;
+  background: #ddd;
+  color: #333;
+  font-size: 0.75em;
+}
+.preview-badge {
+  display: inline-block;
+  padding: 1px 6px;
+  margin-left: 6px;
+  border-radius: 3px;
+  background: #d6e7ff;
+  color: #1a4480;
+  font-size: 0.75em;
+}
 </style>
 </head>
 <body>
@@ -219,6 +237,13 @@ def _row_for_html(
     iso = row.get("iso", "")
     suggestions_cell = row.get("suggestions", "")
     suggestion_items = [s for s in suggestions_cell.split(";") if s]
+    triage_skipped = row.get("triage_skipped", "").strip().lower() == "true"
+    score_substrate = row.get("score_substrate", "").strip().lower()
+    verdict_html = html.escape(verdict)
+    if triage_skipped:
+        verdict_html += '<span class="triage-badge">triage-skipped</span>'
+    if score_substrate == "preview":
+        verdict_html += '<span class="preview-badge">preview</span>'
 
     thumb_name = thumb_lookup.get(file_path, "")
     if thumb_name:
@@ -261,7 +286,7 @@ def _row_for_html(
         f'<tr class="{verdict_class}">'
         f'<td>{thumb_html}</td>'
         f'<td data-value="{html.escape(file_name)}">{html.escape(file_name)}</td>'
-        f'<td data-value="{html.escape(verdict)}">{html.escape(verdict)}</td>'
+        f'<td data-value="{html.escape(verdict)}">{verdict_html}</td>'
         f'<td data-value="{html.escape(focus_score)}">{html.escape(focus_score)}</td>'
         f'<td data-value="{html.escape(confidence)}">{html.escape(confidence)}</td>'
         f'<td>{html.escape(camera)} / {html.escape(lens)}</td>'

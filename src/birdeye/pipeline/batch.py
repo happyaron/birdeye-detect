@@ -18,13 +18,14 @@ intact.
 from __future__ import annotations
 
 import logging
+import queue as _queue_mod
 import shutil
 import signal
 import sys
+import threading
 import time
 import uuid
-from collections import Counter
-from collections import deque
+from collections import Counter, deque
 from concurrent.futures import (
     FIRST_COMPLETED,
     Future,
@@ -36,6 +37,8 @@ from dataclasses import asdict
 from multiprocessing import get_context
 from pathlib import Path
 from typing import Any
+
+import numpy as np
 
 from ..config import Config
 from ..core.result import FocusResult
@@ -55,14 +58,18 @@ from ..output.json_sidecar import write_sidecar
 from ..output.sqlite_store import config_to_json, init_db, record_run, upsert_result
 from . import discovery, resume
 from .io_hints import is_rotational, prefetch_file
-from .reader import OVERSIZED_SENTINEL, READER_SENTINEL, reader_thread
+from .reader import (
+    OVERSIZED_SENTINEL,
+    READER_SENTINEL,
+    reader_thread,
+    reader_thread_preview,
+)
 from .shm_pool import ShmPool
 from .worker import worker_decode as _worker_decode
 from .worker import worker_decode_from_shm as _worker_decode_from_shm
-
-import numpy as np
-import queue as _queue_mod
-import threading
+from .worker_preview import (
+    worker_preview_decode_from_shm as _worker_preview_decode_from_shm,
+)
 
 # Largest RGB payload we'll allocate per shared-memory region. Sized for
 # the largest sensor we currently support (Sony A1: 8640x5760x3 = 149 MB)
@@ -169,6 +176,52 @@ def _probe_exiftool(first_file: Path) -> None:
     from ..io.exif import read_exif
 
     read_exif(first_file)
+
+
+def _decode_triage_preview(
+    jpeg_bytes: bytes, target_size: int
+) -> np.ndarray:
+    """PIL draft-mode JPEG decode -> uint8 RGB ndarray.
+
+    ``target_size`` is the YOLO imgsz used for triage; we hand libjpeg a
+    hint of ``(target_size*2, target_size*2)`` so it picks the nearest
+    DCT-scale (1, 1/2, 1/4, 1/8) that still satisfies the hint. For an
+    8192-wide Canon CR3 preview at target_size=640 this lands on 1/4 scale
+    (2048×1366) in ~70 ms instead of the ~280 ms full-decode path.
+
+    Raises whatever PIL raises on a malformed JPEG; the caller catches.
+    """
+    from io import BytesIO
+
+    from PIL import Image
+
+    img = Image.open(BytesIO(jpeg_bytes))
+    try:
+        img.draft("RGB", (target_size * 2, target_size * 2))
+    except (AttributeError, OSError):
+        # libjpeg-build edge case; fall back to full decode.
+        pass
+    img.load()
+    if img.mode != "RGB":
+        img = img.convert("RGB")
+    return np.asarray(img, dtype=np.uint8)
+
+
+def _run_triage_yolo(
+    detector: Any, rgb: np.ndarray, cfg: Config
+) -> float:
+    """Single YOLO inference for triage. Returns max bird confidence (or 0.0).
+
+    Uses the existing shared ``BirdDetector``. No new model load.
+    """
+    if detector is None:
+        return 0.0
+    dets = detector.detect_with_overrides(
+        rgb, imgsz=cfg.triage_imgsz, conf=cfg.triage_conf
+    )
+    if not dets:
+        return 0.0
+    return max(float(d.confidence) for d in dets)
 
 
 def _build_detector(cfg: Config) -> Any:
@@ -360,6 +413,10 @@ def run_batch(input_dir: Path, cfg: Config) -> int:
             # A single reader thread doing strict in-order reads collapses
             # what would otherwise be 8 concurrent seek streams into one
             # contiguous read pass.
+            #
+            # ``cfg.triage`` also forces seq-io: the triage architecture
+            # depends on the reader-owned raw_shm slot lifetime (Option L,
+            # spec § 4.5), which only exists on the seq-io path.
             use_seq_io = False
             if todo:
                 rot = is_rotational(todo[0])
@@ -368,7 +425,17 @@ def run_batch(input_dir: Path, cfg: Config) -> int:
                     log.info(
                         "rotational HDD detected; using sequential I/O pipeline"
                     )
-            runner = _run_pooled_seq_io if use_seq_io else _run_pooled
+            if cfg.triage and not use_seq_io:
+                use_seq_io = True
+                log.info("triage enabled; using sequential I/O pipeline")
+            if cfg.mode == "fast":
+                # Mode B always uses the seq-io topology — the reader
+                # owns the head + preview read pattern.
+                use_seq_io = True
+                log.info("mode=fast; using selective-read preview pipeline")
+                runner = _run_pooled_seq_io_fast
+            else:
+                runner = _run_pooled_seq_io if use_seq_io else _run_pooled
             exit_code = runner(
                 todo,
                 cfg,
@@ -408,7 +475,15 @@ def run_batch(input_dir: Path, cfg: Config) -> int:
             log.warning("HTML render failed: %s", exc)
 
     elapsed = time.time() - start
-    processed = sum(counters.values())
+    # Verdict counters drive the per-file totals; triage_* counters are
+    # bookkeeping (a triage-skipped file's verdict is no_detection, already
+    # in the sum). Exclude triage_* from the processed total so the user-
+    # visible total still equals the input count.
+    verdict_keys = {
+        "perfect", "good", "soft", "missed",
+        "no_af_data", "no_detection", "skipped",
+    }
+    processed = sum(v for k, v in counters.items() if k in verdict_keys)
     summary = (
         f"processed {processed} files: "
         f"perfect={counters.get('perfect', 0)} "
@@ -421,6 +496,26 @@ def run_batch(input_dir: Path, cfg: Config) -> int:
         f"in {elapsed:.1f}s"
     )
     print(summary)
+    if cfg.triage:
+        triage_summary = (
+            f"triage: "
+            f"{counters.get('triage_skipped', 0)} skipped, "
+            f"{counters.get('triage_passed', 0)} passed, "
+            f"{counters.get('triage_extract_failed', 0)} extract-failed, "
+            f"{counters.get('triage_near_miss', 0)} near-miss"
+        )
+        print(triage_summary, file=sys.stderr)
+    if cfg.mode == "fast":
+        mode_b_summary = (
+            f"mode_b: "
+            f"{counters.get('mode_b_completed', 0)} completed, "
+            f"{counters.get('mode_b_locator_failed', 0)} locator-failed, "
+            f"{counters.get('mode_b_preview_too_large', 0)} too-large, "
+            f"{counters.get('mode_b_read_failed', 0)} read-failed, "
+            f"{counters.get('mode_b_decode_failed', 0)} decode-failed, "
+            f"{counters.get('mode_b_exif_failed', 0)} exif-failed"
+        )
+        print(mode_b_summary, file=sys.stderr)
 
     if stop_requested["flag"]:
         return EXIT_SIGINT
@@ -459,6 +554,7 @@ def _build_write_packet(
     ):
         try:
             from PIL import Image as _PILImage
+
             from ..output.html import THUMB_MAX_EDGE
             arr = payload["rgb"]
             img = _PILImage.fromarray(arr).convert("RGB")
@@ -599,6 +695,11 @@ def _run_inline(
     Mirrors the pool path but skips all IPC. Reuses the same shared detector
     instance the pool path threads through ``_process_payload``.
     """
+    if cfg.triage:
+        log.warning(
+            "--triage requires --workers >= 2; running without triage on "
+            "the inline path"
+        )
     progress = _make_progress(len(todo))
     for f in todo:
         if stop_requested["flag"]:
@@ -979,6 +1080,408 @@ def _run_pooled(
     return EXIT_OK
 
 
+def _run_pooled_seq_io_fast(
+    todo: list[Path],
+    cfg: Config,
+    csv_path: Path,
+    db_path: Path,
+    out_dir: Path,
+    *,
+    want_csv: bool,
+    want_html: bool,
+    want_json: bool,
+    want_sqlite: bool,
+    run_id: str,
+    run_ts: str,
+    counters: Counter[str],
+    thumb_used: set[str],
+    thumb_lookup: dict[str, str],
+    stop_requested: dict[str, bool],
+    detector: Any = None,
+) -> int:
+    """Mode B pipeline: selective preview read + JPEG decode.
+
+    Topology mirrors :func:`_run_pooled_seq_io` but the reader pulls only
+    a head region + the embedded preview JPEG bytes for each file
+    (~5 MB / file vs ~30 MB), and the worker decodes the JPEG with PIL
+    instead of demosaicing through libraw. On any per-file Mode B
+    failure the file is parked in a fall-back queue and re-dispatched
+    via the legacy :func:`_run_pooled_seq_io` after the Mode B pass
+    completes — no file is ever silently dropped (spec § 3 / § 6.6).
+
+    The FocusResult shape and downstream sinks are identical to the
+    full path. Mode B success rows are tagged ``score_substrate="preview"``
+    so a downstream consumer can recognize the substrate.
+    """
+    in_flight_cap = cfg.workers + 2
+    in_flight_sharp_cap = 2
+    in_flight_write_cap = 2
+    progress = _make_progress(len(todo))
+
+    fallback_queue: list[Path] = []
+
+    pending: dict[Future, dict[str, Any]] = {}
+    sharp_pending: deque[tuple[Future, str, int]] = deque()
+    write_pending: deque[tuple[Future, int]] = deque()
+
+    stamps_by_cursor: dict[int, dict] = {}
+    if cfg.profile_stages:
+        def record_stamp(cursor: int, **kw: Any) -> None:
+            stamps_by_cursor.setdefault(cursor, {}).update(kw)
+    else:
+        def record_stamp(cursor: int, **kw: Any) -> None:  # noqa: ARG001
+            return None
+    t_run_start = time.perf_counter()
+
+    from ..core.check import precompute_detections
+
+    n_rgb_regions = in_flight_cap + in_flight_sharp_cap + 1
+    rgb_shm_pool = ShmPool(n_regions=n_rgb_regions, size_bytes=_MAX_RGB_BYTES)
+
+    # raw_shm slot holds [head_bytes || preview_bytes]. Size with slack so
+    # the 256 KB head plus the 16 MB preview cap fit comfortably.
+    raw_slot_bytes = (
+        cfg.mode_b_head_read_bytes + cfg.mode_b_preview_max_bytes
+    )
+    n_raw_regions = cfg.workers + 2
+    raw_shm_pool = ShmPool(n_regions=n_raw_regions, size_bytes=raw_slot_bytes)
+
+    ready_queue: _queue_mod.Queue = _queue_mod.Queue(maxsize=n_raw_regions + 1)
+    reader_stop = threading.Event()
+    reader = threading.Thread(
+        target=reader_thread_preview,
+        args=(
+            todo, ready_queue, raw_shm_pool, reader_stop,
+            cfg.mode_b_head_read_bytes, cfg.mode_b_preview_max_bytes,
+        ),
+        name="birdeye-preview-reader",
+        daemon=True,
+    )
+
+    def _drain_write_one() -> None:
+        if not write_pending:
+            return
+        wf, w_idx = write_pending.popleft()
+        try:
+            wf.result()
+        except Exception as exc:  # noqa: BLE001
+            log.warning("write task failed: %s", exc)
+        record_stamp(w_idx, t_write_completed=time.perf_counter())
+        progress.update(1)
+
+    def _drain_sharp_one(write_pool: ThreadPoolExecutor) -> None:
+        if not sharp_pending:
+            return
+        sf, rgb_shm_name, s_idx = sharp_pending.popleft()
+        write_packet: dict[str, Any] | None = None
+        try:
+            write_packet = sf.result()
+        except Exception as exc:  # noqa: BLE001
+            log.warning("sharpness task failed: %s", exc)
+        record_stamp(s_idx, t_sharp_completed=time.perf_counter())
+        rgb_shm_pool.release(rgb_shm_name)
+        if write_packet is None:
+            progress.update(1)
+            return
+        while len(write_pending) >= in_flight_write_cap:
+            _drain_write_one()
+        record_stamp(s_idx, t_write_submitted=time.perf_counter())
+        wf = write_pool.submit(
+            _run_writes, write_packet, cfg, csv_path, db_path,
+            want_csv=want_csv, want_html=want_html,
+            want_json=want_json, want_sqlite=want_sqlite,
+            run_id=run_id, run_ts=run_ts,
+            counters=counters, thumb_lookup=thumb_lookup,
+        )
+        write_pending.append((wf, s_idx))
+
+    def _handle_preview_payload(
+        payload: dict[str, Any],
+        idx: int,
+        rgb_shm_name: str,
+        file_path: Path,
+        write_pool: ThreadPoolExecutor,
+    ) -> None:
+        """Post-decode: build rgb view, run YOLO, queue sharpness work.
+
+        Tags the eventual FocusResult with ``score_substrate="preview"``
+        via the ``mode_b_preview`` flag in the payload — picked up by
+        the sharpness stage below.
+        """
+        if "decode_proc_s" in payload:
+            record_stamp(idx, decode_proc_s=payload["decode_proc_s"])
+            record_stamp(idx, t_mode_b_jpeg_decode_done=time.perf_counter())
+
+        try:
+            buf = rgb_shm_pool.buffer(payload["shm_name"])
+            rgb_view = np.ndarray(
+                payload["rgb_shape"],
+                dtype=np.dtype(payload["rgb_dtype"]),
+                buffer=buf,
+            )
+            payload["rgb"] = rgb_view
+        except Exception as exc:  # noqa: BLE001
+            log.warning("shm view failed for %s: %s", file_path, exc)
+            rgb_shm_pool.release(rgb_shm_name)
+            counters["skipped"] += 1
+            progress.update(1)
+            return
+
+        try:
+            record_stamp(idx, t_yolo_start=time.perf_counter())
+            precomp = precompute_detections(
+                payload["rgb"], payload["exif"], cfg, detector=detector,
+            )
+            record_stamp(idx, t_yolo_done=time.perf_counter())
+        except Exception as exc:  # noqa: BLE001
+            log.warning("precompute failed for %s: %s", file_path, exc)
+            rgb_shm_pool.release(rgb_shm_name)
+            counters["skipped"] += 1
+            progress.update(1)
+            return
+
+        while len(sharp_pending) >= in_flight_sharp_cap:
+            _drain_sharp_one(write_pool)
+
+        record_stamp(idx, t_sharp_submitted=time.perf_counter())
+        record_stamp(idx, score_substrate="preview", mode_b_completed=True)
+        sf = sharp_pool.submit(
+            _run_sharpness_only_with_substrate,
+            payload, cfg,
+            out_dir=out_dir, want_html=want_html,
+            counters=counters, thumb_used=thumb_used,
+            detector=detector, precomputed=precomp,
+            score_substrate="preview",
+        )
+        sharp_pending.append((sf, rgb_shm_name, idx))
+
+    def _enqueue_fallback(file_path: Path, idx: int) -> None:
+        fallback_queue.append(file_path)
+        record_stamp(idx, mode_b_fallback=True)
+
+    def _drain_one_decode(write_pool: ThreadPoolExecutor) -> None:
+        done_set, _ = wait(pending, return_when=FIRST_COMPLETED, timeout=0.5)
+        if not done_set:
+            return
+        for fut in sorted(done_set, key=lambda f: pending[f]["cursor"]):
+            rec = pending.pop(fut)
+            idx = rec["cursor"]
+            raw_shm_name = rec["raw_shm_name"]
+            rgb_shm_name = rec["rgb_shm_name"]
+            file_path = todo[idx]
+            record_stamp(idx, t_decode_completed=time.perf_counter())
+            # Worker has copied the bytes out by now; release the raw_shm
+            # slot so the reader can refill it.
+            if raw_shm_name is not None:
+                raw_shm_pool.release(raw_shm_name)
+
+            try:
+                payload = fut.result()
+            except Exception as exc:  # noqa: BLE001
+                log.warning("preview worker crashed on %s: %s", file_path, exc)
+                rgb_shm_pool.release(rgb_shm_name)
+                counters["mode_b_decode_failed"] += 1
+                _enqueue_fallback(file_path, idx)
+                continue
+
+            if payload.get("mode_b_fallback"):
+                # Fall through — pick the right counter bucket.
+                kind = payload.get("error_kind", "decode")
+                if kind == "exif":
+                    counters["mode_b_exif_failed"] += 1
+                elif kind == "shm":
+                    counters["mode_b_decode_failed"] += 1
+                else:
+                    counters["mode_b_decode_failed"] += 1
+                log.debug(
+                    "mode_b fall-through for %s: %s",
+                    file_path, payload.get("error", "n/a"),
+                )
+                rgb_shm_pool.release(rgb_shm_name)
+                _enqueue_fallback(file_path, idx)
+                continue
+
+            counters["mode_b_completed"] += 1
+            _handle_preview_payload(
+                payload, idx, rgb_shm_name, file_path, write_pool,
+            )
+
+    ctx = get_context("spawn")
+    try:
+        reader.start()
+        with ProcessPoolExecutor(max_workers=cfg.workers, mp_context=ctx) as pool, \
+                ThreadPoolExecutor(max_workers=1) as sharp_pool, \
+                ThreadPoolExecutor(max_workers=1) as write_pool:
+            reader_done = False
+            while not reader_done or pending:
+                if stop_requested["flag"]:
+                    reader_stop.set()
+                    break
+
+                if not reader_done and len(pending) < in_flight_cap:
+                    try:
+                        item = ready_queue.get(timeout=0.5)
+                    except _queue_mod.Empty:
+                        item = None
+                    if item is READER_SENTINEL:
+                        reader_done = True
+                    elif item is not None:
+                        idx = item["cursor"]
+                        record_stamp(
+                            idx,
+                            file=str(item["path"]),
+                            t_read_start=item.get("t_read_start"),
+                            t_open_done=item.get("t_open_done"),
+                            t_head_read_done=item.get("t_head_read_done"),
+                            t_locate_done=item.get("t_locate_done"),
+                            t_preview_read_done=item.get("t_preview_read_done"),
+                            t_read_done=item.get("t_read_done"),
+                            t_dispatched=time.perf_counter(),
+                        )
+                        err = item["error"]
+                        if err is not None:
+                            # Locator / preview read failure -> fall-through.
+                            if err == "mode_b_locator_failed":
+                                counters["mode_b_locator_failed"] += 1
+                            elif err == "mode_b_preview_too_large":
+                                counters["mode_b_preview_too_large"] += 1
+                            else:
+                                counters["mode_b_read_failed"] += 1
+                            _enqueue_fallback(item["path"], idx)
+                            continue
+
+                        rgb_shm_name = rgb_shm_pool.acquire()
+                        record_stamp(idx, t_decode_submitted=time.perf_counter())
+                        fut = pool.submit(
+                            _worker_preview_decode_from_shm,
+                            str(item["path"]),
+                            item["shm_name"],
+                            int(item["head_n_bytes"]),
+                            int(item["preview_n_bytes"]),
+                            rgb_shm_name,
+                        )
+                        pending[fut] = {
+                            "cursor": idx,
+                            "raw_shm_name": item["shm_name"],
+                            "rgb_shm_name": rgb_shm_name,
+                        }
+                        # Free the raw_shm slot eagerly — the worker has
+                        # taken the bytes via attach. (Worker copies out
+                        # of SHM on its end before returning.) We release
+                        # AFTER the decode completes to avoid races:
+                        # see normal path below in _drain_one_decode.
+                elif pending:
+                    _drain_one_decode(write_pool)
+
+                if len(pending) >= in_flight_cap:
+                    _drain_one_decode(write_pool)
+
+            while pending:
+                if stop_requested["flag"]:
+                    break
+                _drain_one_decode(write_pool)
+
+            # raw_shm is held by the dispatched pending records via
+            # pending[fut]["raw_shm_name"]; release any leftovers.
+            for rec in pending.values():
+                if rec.get("raw_shm_name"):
+                    try:
+                        raw_shm_pool.release(rec["raw_shm_name"])
+                    except Exception:  # noqa: BLE001
+                        pass
+
+            while sharp_pending:
+                _drain_sharp_one(write_pool)
+            while write_pending:
+                _drain_write_one()
+
+            if stop_requested["flag"]:
+                pool.shutdown(wait=False, cancel_futures=True)
+    finally:
+        reader_stop.set()
+        try:
+            while True:
+                ready_queue.get_nowait()
+        except _queue_mod.Empty:
+            pass
+        reader.join(timeout=5.0)
+        # Free any held raw_shm slots: every successfully dispatched
+        # worker has copied the bytes out by now, but pending records
+        # may still reference slots; release defensively.
+        raw_shm_pool.close()
+        rgb_shm_pool.close()
+
+    progress.close()
+
+    # Fall-back pass on files Mode B couldn't handle.
+    if fallback_queue and not stop_requested["flag"]:
+        log.info(
+            "mode_b fall-back: re-dispatching %d files through full path",
+            len(fallback_queue),
+        )
+        # Run the legacy seq-io path on just these files.
+        fb_progress = _make_progress(len(fallback_queue))
+        try:
+            _run_pooled_seq_io(
+                fallback_queue, cfg, csv_path, db_path, out_dir,
+                want_csv=want_csv, want_html=want_html,
+                want_json=want_json, want_sqlite=want_sqlite,
+                run_id=run_id, run_ts=run_ts,
+                counters=counters, thumb_used=thumb_used,
+                thumb_lookup=thumb_lookup,
+                stop_requested=stop_requested, detector=detector,
+            )
+        finally:
+            fb_progress.close()
+
+    if cfg.profile_stages and stamps_by_cursor:
+        from .profile import summarize_and_dump
+        summarize_and_dump(
+            stamps_by_cursor, out_dir,
+            total_wall_s=time.perf_counter() - t_run_start,
+        )
+
+    return EXIT_OK
+
+
+def _run_sharpness_only_with_substrate(
+    payload: dict[str, Any],
+    cfg: Config,
+    *,
+    out_dir: Path,
+    want_html: bool,
+    counters: Counter[str],
+    thumb_used: set[str],
+    detector: Any = None,
+    precomputed: Any = None,
+    score_substrate: str = "libraw",
+) -> dict[str, Any] | None:
+    """Variant of :func:`_run_sharpness_only` that tags the FocusResult
+    with the supplied substrate. Used by the Mode B path so a successful
+    preview-decoded row is marked ``score_substrate="preview"``.
+    """
+    raw_path = Path(payload["file"])
+    err = payload.get("error")
+    if err:
+        log.warning("skipping %s: %s", raw_path, err)
+        counters["skipped"] += 1
+        return None
+    result = _process_payload(
+        payload, cfg, detector=detector, precomputed=precomputed,
+    )
+    if result is None:
+        counters["skipped"] += 1
+        return None
+    # Spec § 6.7 reviewer rule: exactly two assignment sites for
+    # score_substrate. The default ("libraw") on the FocusResult
+    # dataclass is one; this is the other (Mode B success).
+    result.score_substrate = score_substrate  # type: ignore[assignment]
+    return _build_write_packet(
+        result, payload, raw_path, out_dir,
+        want_html=want_html, thumb_used=thumb_used,
+    )
+
+
 def _run_pooled_seq_io(
     todo: list[Path],
     cfg: Config,
@@ -1014,13 +1517,30 @@ def _run_pooled_seq_io(
     in_flight_write_cap = 2
     progress = _make_progress(len(todo))
 
-    # Pending decode futures: maps the future to the cursor index, raw_shm
-    # name (None for oversized files using the direct-path fallback), and
-    # rgb_shm name. Raw_shm is released as soon as the decode completes;
-    # rgb_shm stays through sharpness then write.
-    pending: dict[Future, tuple[int, str | None, str]] = {}
-    sharp_pending: deque[tuple[Future, str]] = deque()
-    write_pending: deque[Future] = deque()
+    # Pending decode futures: maps the future to a record describing what
+    # the slot is doing. ``triage_first`` distinguishes the triage round-trip
+    # (raw_shm slot held across the second dispatch) from the normal full
+    # path. ``raw_size`` is needed for the re-dispatch on triage-pass.
+    # ``rgb_shm_name`` is None during the triage_first phase and acquired
+    # on triage-pass before the full-decode dispatch.
+    pending: dict[
+        Future,
+        dict[str, Any],
+    ] = {}
+    sharp_pending: deque[tuple[Future, str, int]] = deque()
+    write_pending: deque[tuple[Future, int]] = deque()
+
+    # Per-cursor stage timing stamps. Off-by-default diagnostic; the
+    # closure below is a no-op when cfg.profile_stages is False so the
+    # main loop pays only the boolean-check cost on the hot path.
+    stamps_by_cursor: dict[int, dict] = {}
+    if cfg.profile_stages:
+        def record_stamp(cursor: int, **kw: Any) -> None:
+            stamps_by_cursor.setdefault(cursor, {}).update(kw)
+    else:
+        def record_stamp(cursor: int, **kw: Any) -> None:  # noqa: ARG001
+            return None
+    t_run_start = time.perf_counter()
 
     from ..core.check import precompute_detections
 
@@ -1028,7 +1548,12 @@ def _run_pooled_seq_io(
     rgb_shm_pool = ShmPool(n_regions=n_rgb_regions, size_bytes=_MAX_RGB_BYTES)
     # Raw-bytes pool: workers + 2 keeps the reader at most 2 files ahead
     # of the decoders. Memory ≈ (workers + 2) × _MAX_RAW_BYTES.
+    # When triage is on, reserve ``triage_in_flight_cap`` extra slots so
+    # triage round-trips (worker -> main triage YOLO -> worker re-dispatch)
+    # never starve the reader. Spec § 4.5 Option L.
     n_raw_regions = cfg.workers + 2
+    if cfg.triage:
+        n_raw_regions += cfg.triage_in_flight_cap
     raw_shm_pool = ShmPool(n_regions=n_raw_regions, size_bytes=_MAX_RAW_BYTES)
 
     # Bounded queue between reader and main. Capacity matches the raw
@@ -1045,28 +1570,31 @@ def _run_pooled_seq_io(
     def _drain_write_one() -> None:
         if not write_pending:
             return
-        wf = write_pending.popleft()
+        wf, w_idx = write_pending.popleft()
         try:
             wf.result()
         except Exception as exc:  # noqa: BLE001
             log.warning("write task failed: %s", exc)
+        record_stamp(w_idx, t_write_completed=time.perf_counter())
         progress.update(1)
 
     def _drain_sharp_one(write_pool: ThreadPoolExecutor) -> None:
         if not sharp_pending:
             return
-        sf, rgb_shm_name = sharp_pending.popleft()
+        sf, rgb_shm_name, s_idx = sharp_pending.popleft()
         write_packet: dict[str, Any] | None = None
         try:
             write_packet = sf.result()
         except Exception as exc:  # noqa: BLE001
             log.warning("sharpness task failed: %s", exc)
+        record_stamp(s_idx, t_sharp_completed=time.perf_counter())
         rgb_shm_pool.release(rgb_shm_name)
         if write_packet is None:
             progress.update(1)
             return
         while len(write_pending) >= in_flight_write_cap:
             _drain_write_one()
+        record_stamp(s_idx, t_write_submitted=time.perf_counter())
         wf = write_pool.submit(
             _run_writes,
             write_packet,
@@ -1082,86 +1610,375 @@ def _run_pooled_seq_io(
             counters=counters,
             thumb_lookup=thumb_lookup,
         )
-        write_pending.append(wf)
+        write_pending.append((wf, s_idx))
+
+    def _handle_full_payload(
+        payload: dict[str, Any],
+        idx: int,
+        rgb_shm_name: str,
+        file_path: Path,
+        write_pool: ThreadPoolExecutor,
+    ) -> None:
+        """Common path for fully-decoded payloads (rgb in rgb_shm).
+
+        Builds the rgb ndarray view, runs YOLO + AF extract on the main
+        thread, hands the sharpness work off to the sharpness pool.
+        Releases rgb_shm on any failure.
+        """
+        if "decode_proc_s" in payload:
+            record_stamp(idx, decode_proc_s=payload["decode_proc_s"])
+
+        err = payload.get("error")
+        if err:
+            log.warning("skipping %s: %s", payload["file"], err)
+            rgb_shm_pool.release(rgb_shm_name)
+            counters["skipped"] += 1
+            progress.update(1)
+            return
+
+        if "shm_name" not in payload:
+            log.warning("worker returned no shm_name for %s", file_path)
+            rgb_shm_pool.release(rgb_shm_name)
+            counters["skipped"] += 1
+            progress.update(1)
+            return
+
+        try:
+            buf = rgb_shm_pool.buffer(payload["shm_name"])
+            rgb_view = np.ndarray(
+                payload["rgb_shape"],
+                dtype=np.dtype(payload["rgb_dtype"]),
+                buffer=buf,
+            )
+            payload["rgb"] = rgb_view
+        except Exception as exc:  # noqa: BLE001
+            log.warning("shm view failed for %s: %s", file_path, exc)
+            rgb_shm_pool.release(rgb_shm_name)
+            counters["skipped"] += 1
+            progress.update(1)
+            return
+
+        try:
+            record_stamp(idx, t_yolo_start=time.perf_counter())
+            precomp = precompute_detections(
+                payload["rgb"], payload["exif"], cfg, detector=detector,
+            )
+            record_stamp(idx, t_yolo_done=time.perf_counter())
+        except Exception as exc:  # noqa: BLE001
+            log.warning("precompute failed for %s: %s", file_path, exc)
+            rgb_shm_pool.release(rgb_shm_name)
+            counters["skipped"] += 1
+            progress.update(1)
+            return
+
+        while len(sharp_pending) >= in_flight_sharp_cap:
+            _drain_sharp_one(write_pool)
+
+        record_stamp(idx, t_sharp_submitted=time.perf_counter())
+        sf = sharp_pool.submit(
+            _run_sharpness_only,
+            payload,
+            cfg,
+            out_dir=out_dir,
+            want_html=want_html,
+            counters=counters,
+            thumb_used=thumb_used,
+            detector=detector,
+            precomputed=precomp,
+        )
+        sharp_pending.append((sf, rgb_shm_name, idx))
+
+    def _submit_triage_skipped_write(
+        idx: int,
+        file_path: Path,
+        payload: dict[str, Any],
+        max_conf: float,
+        write_pool: ThreadPoolExecutor,
+    ) -> None:
+        """Build a triage-skipped FocusResult and hand it to the write pool.
+
+        Bypasses the sharpness stage entirely — verdict is already decided.
+        """
+        from ..core.check import build_triage_skipped_result
+
+        result = build_triage_skipped_result(
+            file_path, payload["exif"], max_conf, cfg.triage_conf,
+        )
+        write_packet = {
+            "result": result,
+            "raw_path": file_path,
+            "mtime": int(payload["mtime"]),
+            "size": int(payload["size"]),
+            # No JPEG preview kept on the skipped row — the worker already
+            # held the embedded JPEG bytes but we don't write a thumbnail
+            # for triage-skipped files (no card image needed for
+            # no_detection verdict). thumb_name=None tells _run_writes to
+            # skip thumbnail handling.
+            "preview_jpeg_bytes": None,
+            "thumb_rgb_fallback": None,
+            "thumb_name": None,
+            "thumb_path": None,
+        }
+        while len(write_pending) >= in_flight_write_cap:
+            _drain_write_one()
+        record_stamp(idx, t_write_submitted=time.perf_counter())
+        wf = write_pool.submit(
+            _run_writes,
+            write_packet,
+            cfg,
+            csv_path,
+            db_path,
+            want_csv=want_csv,
+            want_html=want_html,
+            want_json=want_json,
+            want_sqlite=want_sqlite,
+            run_id=run_id,
+            run_ts=run_ts,
+            counters=counters,
+            thumb_lookup=thumb_lookup,
+        )
+        write_pending.append((wf, idx))
 
     def _drain_one_decode(write_pool: ThreadPoolExecutor) -> None:
         """Wait for one decode to finish, do post-decode processing
-        (release raw_shm, YOLO, submit sharpness)."""
+        (release raw_shm, triage decision or YOLO, submit sharpness/write)."""
         done_set, _ = wait(pending, return_when=FIRST_COMPLETED, timeout=0.5)
         if not done_set:
             return
-        for fut in sorted(done_set, key=lambda f: pending[f][0]):
-            idx, raw_shm_name, rgb_shm_name = pending.pop(fut)
+        for fut in sorted(done_set, key=lambda f: pending[f]["cursor"]):
+            rec = pending.pop(fut)
+            idx = rec["cursor"]
+            raw_shm_name = rec["raw_shm_name"]
+            rgb_shm_name = rec["rgb_shm_name"]
+            triage_first = rec["triage_first"]
             file_path = todo[idx]
-            # The worker has read raw_shm (if any) and is done with it.
-            # Oversized files use the direct-path fallback with no raw_shm.
-            if raw_shm_name is not None:
-                raw_shm_pool.release(raw_shm_name)
+            record_stamp(idx, t_decode_completed=time.perf_counter())
+
             try:
                 payload = fut.result()
             except Exception as exc:  # noqa: BLE001
                 log.warning("worker crashed on %s: %s", file_path, exc)
-                rgb_shm_pool.release(rgb_shm_name)
+                if raw_shm_name is not None:
+                    raw_shm_pool.release(raw_shm_name)
+                if rgb_shm_name is not None:
+                    rgb_shm_pool.release(rgb_shm_name)
                 counters["skipped"] += 1
                 progress.update(1)
                 continue
 
-            err = payload.get("error")
-            if err:
-                log.warning("skipping %s: %s", payload["file"], err)
-                rgb_shm_pool.release(rgb_shm_name)
-                counters["skipped"] += 1
-                progress.update(1)
-                continue
+            if triage_first:
+                # Worker returned without demosaicing (or fell through on
+                # extract failure and decoded fully — payload tells us
+                # which).
+                if payload.get("error"):
+                    log.warning(
+                        "skipping %s: %s", payload["file"], payload["error"]
+                    )
+                    if raw_shm_name is not None:
+                        raw_shm_pool.release(raw_shm_name)
+                    if rgb_shm_name is not None:
+                        rgb_shm_pool.release(rgb_shm_name)
+                    counters["skipped"] += 1
+                    progress.update(1)
+                    continue
 
-            if "shm_name" not in payload:
-                log.warning("worker returned no shm_name for %s", file_path)
-                rgb_shm_pool.release(rgb_shm_name)
-                counters["skipped"] += 1
-                progress.update(1)
-                continue
+                # Profile-stages: worker-reported extract time.
+                if "triage_extract_s" in payload:
+                    t_now = time.perf_counter()
+                    extract_s = float(payload["triage_extract_s"])
+                    record_stamp(
+                        idx,
+                        t_triage_extract_start=t_now - extract_s,
+                        t_triage_extract_done=t_now,
+                    )
 
-            try:
-                buf = rgb_shm_pool.buffer(payload["shm_name"])
-                rgb_view = np.ndarray(
-                    payload["rgb_shape"],
-                    dtype=np.dtype(payload["rgb_dtype"]),
-                    buffer=buf,
+                if payload.get("triage_extract_failed"):
+                    # Worker fell through to full decode internally and wrote
+                    # rgb into the rgb_shm slot we passed in. Treat the
+                    # payload like a normal full-path one.
+                    counters["triage_extract_failed"] += 1
+                    log.debug(
+                        "triage extract failed for %s: %s; falling through "
+                        "to full path",
+                        file_path,
+                        payload.get("triage_extract_failure_reason", "n/a"),
+                    )
+                    if raw_shm_name is not None:
+                        raw_shm_pool.release(raw_shm_name)
+                    assert rgb_shm_name is not None
+                    _handle_full_payload(
+                        payload, idx, rgb_shm_name, file_path, write_pool,
+                    )
+                    continue
+
+                # Triage extract succeeded. Decode the JPEG + run triage YOLO
+                # on main. Catch any failure -> fall through (re-dispatch).
+                jpeg_bytes = payload.get("triage_jpeg_bytes")
+                triage_decoded: np.ndarray | None = None
+                if jpeg_bytes is not None:
+                    record_stamp(idx, t_triage_decode_start=time.perf_counter())
+                    try:
+                        triage_decoded = _decode_triage_preview(
+                            jpeg_bytes, cfg.triage_imgsz,
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        log.warning(
+                            "triage preview decode failed for %s: %s; "
+                            "falling through to full path", file_path, exc,
+                        )
+                        triage_decoded = None
+                    record_stamp(idx, t_triage_decode_done=time.perf_counter())
+
+                if triage_decoded is None or (
+                    triage_decoded.shape[0] < 320
+                    or triage_decoded.shape[1] < 320
+                ):
+                    # Either decode failed or preview too small to triage
+                    # safely (spec § 7 edge case). Fall through to full
+                    # decode using the same raw_shm + rgb_shm slots.
+                    if triage_decoded is not None:
+                        log.debug(
+                            "triage preview too small for %s (%dx%d); "
+                            "falling through",
+                            file_path,
+                            triage_decoded.shape[1],
+                            triage_decoded.shape[0],
+                        )
+                    counters["triage_extract_failed"] += 1
+                    if raw_shm_name is None or rgb_shm_name is None:
+                        log.warning(
+                            "triage fall-through for %s but no slots "
+                            "to re-dispatch; skipping", file_path,
+                        )
+                        if raw_shm_name is not None:
+                            raw_shm_pool.release(raw_shm_name)
+                        if rgb_shm_name is not None:
+                            rgb_shm_pool.release(rgb_shm_name)
+                        counters["skipped"] += 1
+                        progress.update(1)
+                        continue
+                    record_stamp(
+                        idx, t_decode_submitted=time.perf_counter(),
+                    )
+                    fut2 = pool.submit(
+                        _worker_decode_from_shm,
+                        str(file_path),
+                        raw_shm_name,
+                        int(rec["raw_size"]),
+                        rgb_shm_name,
+                        triage_first=False,
+                    )
+                    pending[fut2] = {
+                        "cursor": idx,
+                        "raw_shm_name": raw_shm_name,
+                        "rgb_shm_name": rgb_shm_name,
+                        "triage_first": False,
+                        "raw_size": rec["raw_size"],
+                    }
+                    continue
+
+                # Run triage YOLO.
+                try:
+                    record_stamp(idx, t_triage_yolo_start=time.perf_counter())
+                    max_conf = _run_triage_yolo(detector, triage_decoded, cfg)
+                    record_stamp(idx, t_triage_yolo_done=time.perf_counter())
+                except Exception as exc:  # noqa: BLE001
+                    log.warning(
+                        "triage YOLO failed for %s: %s; falling through "
+                        "to full path", file_path, exc,
+                    )
+                    counters["triage_extract_failed"] += 1
+                    if raw_shm_name is None or rgb_shm_name is None:
+                        if raw_shm_name is not None:
+                            raw_shm_pool.release(raw_shm_name)
+                        if rgb_shm_name is not None:
+                            rgb_shm_pool.release(rgb_shm_name)
+                        counters["skipped"] += 1
+                        progress.update(1)
+                        continue
+                    fut2 = pool.submit(
+                        _worker_decode_from_shm,
+                        str(file_path),
+                        raw_shm_name,
+                        int(rec["raw_size"]),
+                        rgb_shm_name,
+                        triage_first=False,
+                    )
+                    pending[fut2] = {
+                        "cursor": idx,
+                        "raw_shm_name": raw_shm_name,
+                        "rgb_shm_name": rgb_shm_name,
+                        "triage_first": False,
+                        "raw_size": rec["raw_size"],
+                    }
+                    continue
+
+                record_stamp(idx, triage_max_conf=max_conf)
+
+                if max_conf < cfg.triage_conf:
+                    # Skip — short-circuit to no_detection.
+                    if cfg.triage_near_miss_log > 0.0 and max_conf >= cfg.triage_near_miss_log:
+                        log.warning(
+                            "triage near-miss: %s max_conf=%.3f",
+                            file_path, max_conf,
+                        )
+                        counters["triage_near_miss"] += 1
+                    counters["triage_skipped"] += 1
+                    record_stamp(idx, triage_skipped=True)
+                    # Release both slots — we're done with the file.
+                    if raw_shm_name is not None:
+                        raw_shm_pool.release(raw_shm_name)
+                    if rgb_shm_name is not None:
+                        rgb_shm_pool.release(rgb_shm_name)
+                    _submit_triage_skipped_write(
+                        idx, file_path, payload, max_conf, write_pool,
+                    )
+                    continue
+
+                # Pass — re-dispatch the same file for full decode using
+                # the still-held raw_shm + rgb_shm slots.
+                counters["triage_passed"] += 1
+                record_stamp(idx, triage_skipped=False)
+                if raw_shm_name is None or rgb_shm_name is None:
+                    log.warning(
+                        "triage pass for %s but no slots to re-dispatch; "
+                        "skipping", file_path,
+                    )
+                    if raw_shm_name is not None:
+                        raw_shm_pool.release(raw_shm_name)
+                    if rgb_shm_name is not None:
+                        rgb_shm_pool.release(rgb_shm_name)
+                    counters["skipped"] += 1
+                    progress.update(1)
+                    continue
+                record_stamp(
+                    idx, t_decode_submitted=time.perf_counter(),
                 )
-                payload["rgb"] = rgb_view
-            except Exception as exc:  # noqa: BLE001
-                log.warning("shm view failed for %s: %s", file_path, exc)
-                rgb_shm_pool.release(rgb_shm_name)
-                counters["skipped"] += 1
-                progress.update(1)
-                continue
-
-            try:
-                precomp = precompute_detections(
-                    payload["rgb"], payload["exif"], cfg, detector=detector,
+                fut2 = pool.submit(
+                    _worker_decode_from_shm,
+                    str(file_path),
+                    raw_shm_name,
+                    int(rec["raw_size"]),
+                    rgb_shm_name,
+                    triage_first=False,
                 )
-            except Exception as exc:  # noqa: BLE001
-                log.warning("precompute failed for %s: %s", file_path, exc)
-                rgb_shm_pool.release(rgb_shm_name)
-                counters["skipped"] += 1
-                progress.update(1)
+                pending[fut2] = {
+                    "cursor": idx,
+                    "raw_shm_name": raw_shm_name,
+                    "rgb_shm_name": rgb_shm_name,
+                    "triage_first": False,
+                    "raw_size": rec["raw_size"],
+                }
                 continue
 
-            while len(sharp_pending) >= in_flight_sharp_cap:
-                _drain_sharp_one(write_pool)
-
-            sf = sharp_pool.submit(
-                _run_sharpness_only,
-                payload,
-                cfg,
-                out_dir=out_dir,
-                want_html=want_html,
-                counters=counters,
-                thumb_used=thumb_used,
-                detector=detector,
-                precomputed=precomp,
+            # Normal (non-triage-first) post-decode path.
+            # The worker has read raw_shm (if any) and is done with it.
+            if raw_shm_name is not None:
+                raw_shm_pool.release(raw_shm_name)
+            assert rgb_shm_name is not None
+            _handle_full_payload(
+                payload, idx, rgb_shm_name, file_path, write_pool,
             )
-            sharp_pending.append((sf, rgb_shm_name))
 
     ctx = get_context("spawn")
     try:
@@ -1185,29 +2002,43 @@ def _run_pooled_seq_io(
                     if item is READER_SENTINEL:
                         reader_done = True
                     elif item is not None:
+                        record_stamp(
+                            item["cursor"],
+                            file=str(item["path"]),
+                            t_read_start=item.get("t_read_start"),
+                            t_open_done=item.get("t_open_done"),
+                            t_data_buffered=item.get("t_data_buffered"),
+                            t_read_done=item.get("t_read_done"),
+                            t_dispatched=time.perf_counter(),
+                        )
                         if item["error"] == OVERSIZED_SENTINEL:
                             # File too large for the raw_shm slot — dispatch
                             # via the direct-path worker so it can stream
                             # the file itself. Sony A1 II uncompressed
                             # ARWs (>100 MB) hit this path; CR3s do not.
+                            # Triage doesn't apply here (spec § 7 / non-goals).
                             log.info(
                                 "file %s exceeds raw_shm slot; using "
                                 "direct-path decoder for this one",
                                 item["path"],
                             )
                             rgb_shm_name = rgb_shm_pool.acquire()
+                            record_stamp(
+                                item["cursor"],
+                                t_decode_submitted=time.perf_counter(),
+                            )
                             fut = pool.submit(
                                 _worker_decode,
                                 str(item["path"]),
                                 rgb_shm_name,
                             )
-                            # No raw_shm to release; pass a sentinel for
-                            # the second tuple slot.
-                            pending[fut] = (
-                                item["cursor"],
-                                None,  # no raw_shm
-                                rgb_shm_name,
-                            )
+                            pending[fut] = {
+                                "cursor": item["cursor"],
+                                "raw_shm_name": None,
+                                "rgb_shm_name": rgb_shm_name,
+                                "triage_first": False,
+                                "raw_size": 0,
+                            }
                         elif item["error"] is not None:
                             log.warning(
                                 "skipping %s: %s", item["path"], item["error"]
@@ -1215,19 +2046,54 @@ def _run_pooled_seq_io(
                             counters["skipped"] += 1
                             progress.update(1)
                         else:
-                            rgb_shm_name = rgb_shm_pool.acquire()
-                            fut = pool.submit(
-                                _worker_decode_from_shm,
-                                str(item["path"]),
-                                item["shm_name"],
-                                item["n_bytes"],
-                                rgb_shm_name,
-                            )
-                            pending[fut] = (
-                                item["cursor"],
-                                item["shm_name"],
-                                rgb_shm_name,
-                            )
+                            if cfg.triage:
+                                # Triage-first dispatch. Allocate rgb_shm
+                                # up front so the worker's fall-through
+                                # path (extract failure -> full demosaic)
+                                # has a place to write rgb. When triage
+                                # succeeds the slot is released
+                                # immediately on the skip branch (or
+                                # reused for the re-dispatch on pass).
+                                rgb_shm_name = rgb_shm_pool.acquire()
+                                record_stamp(
+                                    item["cursor"],
+                                    t_decode_submitted=time.perf_counter(),
+                                )
+                                fut = pool.submit(
+                                    _worker_decode_from_shm,
+                                    str(item["path"]),
+                                    item["shm_name"],
+                                    item["n_bytes"],
+                                    rgb_shm_name,
+                                    triage_first=True,
+                                )
+                                pending[fut] = {
+                                    "cursor": item["cursor"],
+                                    "raw_shm_name": item["shm_name"],
+                                    "rgb_shm_name": rgb_shm_name,
+                                    "triage_first": True,
+                                    "raw_size": int(item["n_bytes"]),
+                                }
+                            else:
+                                rgb_shm_name = rgb_shm_pool.acquire()
+                                record_stamp(
+                                    item["cursor"],
+                                    t_decode_submitted=time.perf_counter(),
+                                )
+                                fut = pool.submit(
+                                    _worker_decode_from_shm,
+                                    str(item["path"]),
+                                    item["shm_name"],
+                                    item["n_bytes"],
+                                    rgb_shm_name,
+                                )
+                                pending[fut] = {
+                                    "cursor": item["cursor"],
+                                    "raw_shm_name": item["shm_name"],
+                                    "rgb_shm_name": rgb_shm_name,
+                                    "triage_first": False,
+                                    "raw_size": int(item["n_bytes"]),
+                                }
                 elif pending:
                     _drain_one_decode(write_pool)
 
@@ -1261,6 +2127,15 @@ def _run_pooled_seq_io(
         raw_shm_pool.close()
 
     progress.close()
+
+    if cfg.profile_stages and stamps_by_cursor:
+        from .profile import summarize_and_dump
+        summarize_and_dump(
+            stamps_by_cursor,
+            out_dir,
+            total_wall_s=time.perf_counter() - t_run_start,
+        )
+
     return EXIT_OK
 
 

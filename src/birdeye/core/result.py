@@ -8,6 +8,7 @@ from typing import Literal
 Verdict = Literal["perfect", "good", "soft", "missed", "no_af_data", "no_detection"]
 Confidence = Literal["low", "medium", "high"]
 AFSource = Literal["canon", "sony", "detector", "hybrid", "unknown"]
+ScoreSubstrate = Literal["libraw", "preview"]
 
 
 @dataclass
@@ -44,3 +45,14 @@ class FocusResult:
     # well-exposed photo. Never contains the word "delete" (enforced at the
     # engine level — distant subjects are surfaced as crop hints, not deletes).
     suggestions: list[str] = field(default_factory=list)
+    # Phase 2.5 (embedded-JPEG triage): True only when the row was decided by
+    # the triage short-circuit (verdict=no_detection without running libraw
+    # postprocess). Default False keeps every existing construction site
+    # unchanged. Only ``build_triage_skipped_result`` flips it to True.
+    triage_skipped: bool = False
+    # Phase 2.6 (Mode B): which substrate produced this row's
+    # sharpness measurements. Default "libraw" preserves every existing
+    # construction site; the Mode B worker is the sole place that flips
+    # this to "preview" (spec § 6.7 reviewer rule: exactly two assignment
+    # sites — the default here and the Mode B success path).
+    score_substrate: ScoreSubstrate = "libraw"

@@ -104,6 +104,61 @@ class BirdDetector:
         detections.sort(key=lambda d: d.confidence, reverse=True)
         return detections
 
+    def detect_with_overrides(
+        self,
+        rgb: np.ndarray,
+        *,
+        imgsz: int,
+        conf: float,
+    ) -> list[Detection]:
+        """Run YOLO with caller-supplied imgsz/conf, no permanent state change.
+
+        Used by the triage path so the same model instance answers two
+        different questions per file ("is there a bird at all" at imgsz=640
+        on the preview, then "where exactly is the bird" at imgsz=1280 on the
+        full demosaic). The model is loaded lazily exactly like ``detect``;
+        no second YOLO instance is constructed.
+        """
+        if self._model is None:
+            from ultralytics import YOLO
+            self._model = YOLO(self._model_name)
+
+        results = self._model(
+            rgb,
+            device=self._device,
+            imgsz=imgsz,
+            conf=conf,
+            half=self._half,
+            verbose=False,
+        )
+
+        detections: list[Detection] = []
+        for result in results:
+            boxes = result.boxes
+            if boxes is None:
+                continue
+            for i in range(len(boxes)):
+                cls_id = int(boxes.cls[i].item())
+                if cls_id != BIRD_CLASS_ID:
+                    continue
+                xyxy = boxes.xyxy[i].cpu().numpy()
+                detections.append(
+                    Detection(
+                        bbox=(
+                            int(round(xyxy[0])),
+                            int(round(xyxy[1])),
+                            int(round(xyxy[2])),
+                            int(round(xyxy[3])),
+                        ),
+                        confidence=float(boxes.conf[i].item()),
+                        class_id=cls_id,
+                        class_name="bird",
+                    )
+                )
+
+        detections.sort(key=lambda d: d.confidence, reverse=True)
+        return detections
+
     def detect_around(
         self,
         rgb: np.ndarray,

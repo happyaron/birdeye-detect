@@ -12,6 +12,7 @@ and breaking the "workers do not import ultralytics" contract (criterion 13).
 
 from __future__ import annotations
 
+import time
 from pathlib import Path
 from typing import Any
 
@@ -69,6 +70,7 @@ def worker_decode(file_str: str, shm_name: str | None = None) -> dict[str, Any]:
             "error_kind": "exif",
         }
 
+    t_decode_start = time.perf_counter()
     try:
         decoded = decode_raw(file_path)
     except RawDecodeError as exc:
@@ -89,6 +91,7 @@ def worker_decode(file_str: str, shm_name: str | None = None) -> dict[str, Any]:
             "error": f"raw decode failed: {exc}",
             "error_kind": "raw_decode",
         }
+    decode_proc_s = time.perf_counter() - t_decode_start
 
     rgb = decoded.rgb
     base: dict[str, Any] = {
@@ -97,6 +100,7 @@ def worker_decode(file_str: str, shm_name: str | None = None) -> dict[str, Any]:
         "size": size,
         "preview_jpeg_bytes": decoded.preview_jpeg_bytes,
         "exif": exif,
+        "decode_proc_s": decode_proc_s,
     }
 
     if shm_name is not None:
@@ -140,11 +144,45 @@ def worker_decode(file_str: str, shm_name: str | None = None) -> dict[str, Any]:
     return {**base, "rgb": rgb}
 
 
+def _extract_thumb_bytes(raw_obj: Any) -> tuple[bytes | None, str | None]:
+    """Try to grab the embedded JPEG preview as raw bytes.
+
+    Returns ``(jpeg_bytes, None)`` on success, ``(None, reason)`` on any
+    failure. The reason string is for the audit log; the caller treats
+    any failure identically (fall through to the full demosaic path).
+
+    Bare ``bytes`` only — no PIL, no decode. The main process owns image
+    libraries; the worker stays slim (criterion 13 / spec § 6).
+    """
+    try:
+        import rawpy  # noqa: F401
+    except ImportError:
+        return None, "rawpy unavailable"
+    try:
+        thumb = raw_obj.extract_thumb()
+    except Exception as exc:  # noqa: BLE001 — rawpy raises broad errors
+        return None, f"extract_thumb raised: {exc}"
+    if thumb is None:
+        return None, "thumb is None"
+    fmt = getattr(thumb, "format", None)
+    fmt_name = getattr(fmt, "name", str(fmt)).upper() if fmt is not None else ""
+    data = getattr(thumb, "data", None)
+    if data is None:
+        return None, "thumb.data is None"
+    if "JPEG" not in fmt_name:
+        return None, f"thumb format not JPEG (got {fmt_name!r})"
+    if not isinstance(data, (bytes, bytearray)):
+        return None, f"thumb.data not bytes (got {type(data).__name__})"
+    return bytes(data), None
+
+
 def worker_decode_from_shm(
     file_str: str,
     raw_shm_name: str,
     raw_size: int,
-    rgb_shm_name: str,
+    rgb_shm_name: str | None,
+    *,
+    triage_first: bool = False,
 ) -> dict[str, Any]:
     """Decode RAW bytes from *raw_shm_name* into *rgb_shm_name*.
 
@@ -154,16 +192,23 @@ def worker_decode_from_shm(
     sequential read per file (in the reader) instead of N concurrent
     seeky reads (one per worker).
 
+    When *triage_first* is True, the worker attempts the embedded-JPEG
+    extraction path (extract_thumb -> raw bytes) and returns early
+    without running libraw postprocess. Main process then decodes the
+    JPEG + runs the triage YOLO + decides whether to re-dispatch this
+    file for full demosaic. On extract failure (no thumb, non-JPEG,
+    rawpy raised), the worker falls through to the full demosaic so
+    no file is ever silently dropped.
+
     Returns the same metadata dict shape as ``worker_decode`` with a
     SHM-backed rgb, so the main pipeline doesn't need a separate handler.
     """
-    from io import BytesIO
     from multiprocessing import shared_memory
 
     import numpy as np
 
-    from ..io.exif import read_exif
-    from ..io.raw import decode_raw_from_bytes
+    from ..io.exif_from_raw import ExifFromRawError, build_exif_from_raw
+    from ..io.raw import _open_raw_from_bytes, _postprocess_and_preview
 
     file_path = Path(file_str)
     try:
@@ -172,28 +217,6 @@ def worker_decode_from_shm(
         size = int(st.st_size)
     except OSError as exc:
         return {"file": file_str, "error": f"stat failed: {exc}", "error_kind": "stat"}
-
-    # EXIF still reads from the path (exiftool subprocess); the file
-    # should be hot in the kernel page cache because the reader thread
-    # just sequentially read it.
-    try:
-        exif = read_exif(file_path)
-    except ExifToolMissingError as exc:
-        return {
-            "file": file_str,
-            "mtime": mtime,
-            "size": size,
-            "error": str(exc),
-            "error_kind": "exiftool",
-        }
-    except Exception as exc:  # noqa: BLE001
-        return {
-            "file": file_str,
-            "mtime": mtime,
-            "size": size,
-            "error": f"exif read failed: {exc}",
-            "error_kind": "exif",
-        }
 
     # Attach the raw bytes SHM region and snapshot the bytes. We must
     # copy out because BytesIO/libraw want a contiguous bytes object —
@@ -207,7 +230,6 @@ def worker_decode_from_shm(
             "file": file_str,
             "mtime": mtime,
             "size": size,
-            "exif": exif,
             "error": f"raw_shm attach failed: {exc}",
             "error_kind": "shm",
         }
@@ -217,7 +239,6 @@ def worker_decode_from_shm(
                 "file": file_str,
                 "mtime": mtime,
                 "size": size,
-                "exif": exif,
                 "error": (
                     f"raw_size {raw_size} exceeds raw_shm size {raw_shm.size}"
                 ),
@@ -230,8 +251,90 @@ def worker_decode_from_shm(
         except Exception:  # noqa: BLE001
             pass
 
+    t_decode_start = time.perf_counter()
     try:
-        decoded = decode_raw_from_bytes(raw_bytes)
+        raw_obj = _open_raw_from_bytes(raw_bytes)
+    except RawDecodeError as exc:
+        return {
+            "file": file_str,
+            "mtime": mtime,
+            "size": size,
+            "error": str(exc),
+            "error_kind": "raw_decode",
+        }
+    except Exception as exc:  # noqa: BLE001
+        return {
+            "file": file_str,
+            "mtime": mtime,
+            "size": size,
+            "error": f"raw decode failed: {exc}",
+            "error_kind": "raw_decode",
+        }
+
+    # EXIF/MakerNote: pure-Python byte parse + libraw fields. No subprocess.
+    # Must happen while raw_obj is still open — postprocess + close
+    # invalidates the .other/.lens/.sizes accessors.
+    try:
+        exif = build_exif_from_raw(raw_obj, raw_bytes)
+    except ExifFromRawError as exc:
+        try:
+            raw_obj.close()
+        except Exception:  # noqa: BLE001
+            pass
+        return {
+            "file": file_str,
+            "mtime": mtime,
+            "size": size,
+            "error": str(exc),
+            "error_kind": "exif",
+        }
+    except Exception as exc:  # noqa: BLE001
+        try:
+            raw_obj.close()
+        except Exception:  # noqa: BLE001
+            pass
+        return {
+            "file": file_str,
+            "mtime": mtime,
+            "size": size,
+            "error": f"exif read failed: {exc}",
+            "error_kind": "exif",
+        }
+
+    # Triage-first path: attempt embedded JPEG extraction, then bail
+    # before demosaic. Falls through to the full path on any failure.
+    if triage_first:
+        t_thumb_start = time.perf_counter()
+        jpeg_bytes, fail_reason = _extract_thumb_bytes(raw_obj)
+        triage_extract_s = time.perf_counter() - t_thumb_start
+        if jpeg_bytes is not None:
+            try:
+                raw_obj.close()
+            except Exception:  # noqa: BLE001
+                pass
+            del raw_bytes
+            return {
+                "file": file_str,
+                "mtime": mtime,
+                "size": size,
+                "exif": exif,
+                "triage_jpeg_bytes": jpeg_bytes,
+                "triage_extract_failed": False,
+                "triage_extract_s": triage_extract_s,
+            }
+        # Extract failed — fall through to full demosaic so the file is
+        # never dropped. The main process notices triage_extract_failed=True
+        # and treats this as a normal full-path payload.
+        triage_failed_marker = {
+            "triage_extract_failed": True,
+            "triage_extract_failure_reason": fail_reason,
+            "triage_extract_s": triage_extract_s,
+        }
+    else:
+        triage_failed_marker = {}
+
+    try:
+        decoded = _postprocess_and_preview(raw_obj, "<bytes>")
     except RawDecodeError as exc:
         return {
             "file": file_str,
@@ -240,6 +343,7 @@ def worker_decode_from_shm(
             "exif": exif,
             "error": str(exc),
             "error_kind": "raw_decode",
+            **triage_failed_marker,
         }
     except Exception as exc:  # noqa: BLE001
         return {
@@ -249,7 +353,9 @@ def worker_decode_from_shm(
             "exif": exif,
             "error": f"raw decode failed: {exc}",
             "error_kind": "raw_decode",
+            **triage_failed_marker,
         }
+    decode_proc_s = time.perf_counter() - t_decode_start
 
     # Free the in-worker bytes buffer before we allocate more.
     del raw_bytes
@@ -298,4 +404,6 @@ def worker_decode_from_shm(
         "rgb_shape": tuple(int(x) for x in rgb.shape),
         "rgb_dtype": str(rgb.dtype),
         "rgb_nbytes": nbytes,
+        "decode_proc_s": decode_proc_s,
+        **triage_failed_marker,
     }

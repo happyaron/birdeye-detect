@@ -41,7 +41,9 @@ CREATE TABLE IF NOT EXISTS results (
     iso INTEGER,
     suggestions TEXT,
     run_id TEXT,
-    run_ts TEXT
+    run_ts TEXT,
+    triage_skipped INTEGER DEFAULT 0,
+    score_substrate TEXT DEFAULT 'libraw'
 );
 CREATE TABLE IF NOT EXISTS runs (
     run_id TEXT PRIMARY KEY,
@@ -52,9 +54,30 @@ CREATE TABLE IF NOT EXISTS runs (
 """
 
 
+def _migrate(conn: sqlite3.Connection) -> None:
+    """Apply additive schema migrations for pre-triage DBs.
+
+    ``ALTER TABLE … ADD COLUMN`` is idempotent only if guarded; the
+    ``OperationalError`` on a re-add is benign.
+    """
+    try:
+        conn.execute(
+            "ALTER TABLE results ADD COLUMN triage_skipped INTEGER DEFAULT 0"
+        )
+    except sqlite3.OperationalError:
+        pass
+    try:
+        conn.execute(
+            "ALTER TABLE results ADD COLUMN score_substrate TEXT DEFAULT 'libraw'"
+        )
+    except sqlite3.OperationalError:
+        pass
+
+
 def _connect(db_path: Path) -> sqlite3.Connection:
     conn = sqlite3.connect(str(db_path))
     conn.executescript(_SCHEMA)
+    _migrate(conn)
     return conn
 
 
@@ -108,8 +131,9 @@ def upsert_result(
                 sharpness_eye, sharpness_surround, sharpness_global_p95,
                 detection_bbox, detection_confidence,
                 camera, lens, aperture, shutter, iso,
-                suggestions, run_id, run_ts
-            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                suggestions, run_id, run_ts, triage_skipped,
+                score_substrate
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             """,
             (
                 result.file,
@@ -134,6 +158,8 @@ def upsert_result(
                 suggestions,
                 run_id,
                 run_ts,
+                1 if result.triage_skipped else 0,
+                result.score_substrate,
             ),
         )
         conn.commit()

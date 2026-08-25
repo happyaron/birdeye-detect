@@ -139,6 +139,45 @@ def _build_no_af_result(
     )
 
 
+def build_triage_skipped_result(
+    path: Path,
+    exif: dict[str, Any],
+    triage_max_conf: float,
+    triage_conf_threshold: float,
+) -> FocusResult:
+    """Construct a FocusResult for a file the triage path short-circuited.
+
+    Sets verdict="no_detection", focus_score=None, confidence="low". Populates
+    lens/aperture/shutter/iso from EXIF so the audit columns are honest for
+    triage-skipped rows. ``triage_skipped`` is the only place in the codebase
+    that flips this flag to True.
+    """
+    note = (
+        f"triage skipped (max_conf={triage_max_conf:.3f} "
+        f"< {triage_conf_threshold:.3f})"
+    )
+    result = FocusResult(
+        file=str(path.resolve()),
+        verdict="no_detection",
+        focus_score=None,
+        confidence="low",
+        eye_location=None,
+        af_source="unknown",
+        sharpness_eye=None,
+        sharpness_surround=None,
+        sharpness_global_p95=None,
+        tenengrad_eye=None,
+        camera=_camera_string(exif),
+        lens=_exif_str(exif, "LensModel", "Lens", "LensID"),
+        aperture=_exif_float(exif, "FNumber", "ApertureValue"),
+        shutter=_exif_str(exif, "ExposureTime", "ShutterSpeedValue"),
+        iso=_exif_int(exif, "ISO", "ISOSpeed", "ISOSpeedRatings"),
+        notes=[note],
+        triage_skipped=True,
+    )
+    return result
+
+
 def _run_detection(
     rgb: np.ndarray,
     cfg: Config,

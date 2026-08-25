@@ -19,6 +19,7 @@ from .errors import ConfigError
 AFTrust = Literal["trust", "cross-check"]
 Strategy = Literal["af-first", "hybrid", "detector-always"]
 OutputFormat = Literal["pretty", "csv"]
+BatchMode = Literal["full", "fast"]
 ProvenanceSource = Literal["cli", "env", "file", "default"]
 
 DEFAULT_CONFIG_PATH = Path("~/.config/birdeye/config.toml").expanduser()
@@ -29,6 +30,7 @@ _SUPPORTED_OUTPUT: tuple[str, ...] = ("pretty", "csv")
 _SUPPORTED_DEVICES: tuple[str, ...] = ("auto", "cuda", "mps", "xpu", "cpu")
 # Phase 2: valid `batch --output` list members.
 _SUPPORTED_BATCH_FORMATS: tuple[str, ...] = ("html", "csv", "json", "sqlite")
+_SUPPORTED_MODES: tuple[str, ...] = ("full", "fast")
 
 
 def _default_workers() -> int:
@@ -67,6 +69,36 @@ class Config:
     suggest_clip_frac: float = 0.02
     suggest_lum_low: float = 0.15
     suggest_lum_high: float = 0.85
+    # Diagnostics: when True, the batch pipeline timestamps every stage
+    # transition per image and writes a P50/P90/max summary to stderr plus
+    # a per-image profile.csv into out_dir. Default off; the always-on
+    # stamping in reader/worker is sub-µs and not gated by this.
+    profile_stages: bool = False
+    # Embedded-JPEG triage (batch only). When True, the worker emits the
+    # embedded preview JPEG via extract_thumb() before demosaic; the main
+    # process runs a fast YOLO pass on the preview and short-circuits
+    # bird-empty files to verdict="no_detection" without ever calling
+    # libraw postprocess. Single-image `check` ignores this field.
+    triage: bool = False
+    triage_imgsz: int = 640
+    # Default lowered from spec-stated 0.10 to 0.05 after the validation
+    # harness on examples/raw/ showed recall = 88.9% at 0.10 (one
+    # distant-bird CR3 missed). At 0.05 recall is 100% on the calibration
+    # set; the spec § 8 A2 / § 12 fallback explicitly authorizes this
+    # drop. Users with denser bird-empty shoots can raise it back via
+    # --triage-conf at the cost of risking a missed distant bird.
+    triage_conf: float = 0.05
+    triage_near_miss_log: float = 0.02
+    triage_in_flight_cap: int = 2
+    # Mode B (selective-read preview pipeline). When ``mode == "fast"``
+    # the batch reader pulls only the embedded full-res JPEG preview
+    # bytes per file instead of the whole RAW; the worker decodes that
+    # JPEG to RGB and parses EXIF from CMT2/IFD0. Default ``full``
+    # preserves byte-identical pre-change behaviour. Mutually exclusive
+    # with ``triage``; rejected at config validation if both set.
+    mode: BatchMode = "full"
+    mode_b_head_read_bytes: int = 262144
+    mode_b_preview_max_bytes: int = 16 * 1024 * 1024
 
 
 # Map field name -> ENV var
@@ -99,6 +131,15 @@ _ENV_KEYS: dict[str, str] = {
     "suggest_clip_frac": "BIRDEYE_SUGGEST_CLIP_FRAC",
     "suggest_lum_low": "BIRDEYE_SUGGEST_LUM_LOW",
     "suggest_lum_high": "BIRDEYE_SUGGEST_LUM_HIGH",
+    "profile_stages": "BIRDEYE_PROFILE_STAGES",
+    "triage": "BIRDEYE_TRIAGE",
+    "triage_imgsz": "BIRDEYE_TRIAGE_IMGSZ",
+    "triage_conf": "BIRDEYE_TRIAGE_CONF",
+    "triage_near_miss_log": "BIRDEYE_TRIAGE_NEAR_MISS_LOG",
+    "triage_in_flight_cap": "BIRDEYE_TRIAGE_IN_FLIGHT_CAP",
+    "mode": "BIRDEYE_MODE",
+    "mode_b_head_read_bytes": "BIRDEYE_MODE_B_HEAD_READ_BYTES",
+    "mode_b_preview_max_bytes": "BIRDEYE_MODE_B_PREVIEW_MAX_BYTES",
 }
 
 
@@ -232,10 +273,85 @@ def _coerce(name: str, raw: Any) -> Any:
         if raw in (None, ""):
             return None
         return Path(str(raw)).expanduser()
-    if name in {"force", "recursive", "suggest_enable"}:
+    if name in {"force", "recursive", "suggest_enable", "profile_stages", "triage"}:
         return _coerce_bool(name, raw)
+    if name == "triage_imgsz":
+        try:
+            value = int(raw)
+        except (TypeError, ValueError) as exc:
+            raise ConfigError(f"{name!r} must be an integer, got {raw!r}") from exc
+        if value < 320 or value > 1280:
+            raise ConfigError(
+                f"triage_imgsz must be in [320, 1280], got {value}"
+            )
+        if value % 32 != 0:
+            raise ConfigError(
+                f"triage_imgsz must be a multiple of 32, got {value}"
+            )
+        return value
+    if name == "triage_conf":
+        try:
+            value = float(raw)
+        except (TypeError, ValueError) as exc:
+            raise ConfigError(f"{name!r} must be a float, got {raw!r}") from exc
+        if not (0.0 < value < 1.0):
+            raise ConfigError(
+                f"triage_conf must be in (0.0, 1.0), got {value}"
+            )
+        return value
+    if name == "triage_near_miss_log":
+        try:
+            value = float(raw)
+        except (TypeError, ValueError) as exc:
+            raise ConfigError(f"{name!r} must be a float, got {raw!r}") from exc
+        if value < 0.0 or value >= 1.0:
+            raise ConfigError(
+                f"triage_near_miss_log must be in [0.0, 1.0), got {value}"
+            )
+        return value
+    if name == "triage_in_flight_cap":
+        try:
+            value = int(raw)
+        except (TypeError, ValueError) as exc:
+            raise ConfigError(f"{name!r} must be an integer, got {raw!r}") from exc
+        if value < 1:
+            raise ConfigError(
+                f"triage_in_flight_cap must be >= 1, got {value}"
+            )
+        return value
     if name == "output_formats":
         return parse_output_formats(raw)
+    if name == "mode":
+        norm = str(raw).strip().lower()
+        if norm not in _SUPPORTED_MODES:
+            raise ConfigError(
+                f"mode must be one of {_SUPPORTED_MODES}, got {raw!r}"
+            )
+        return norm
+    if name == "mode_b_head_read_bytes":
+        try:
+            value = int(raw)
+        except (TypeError, ValueError) as exc:
+            raise ConfigError(
+                f"{name!r} must be an integer, got {raw!r}"
+            ) from exc
+        if value < 65536:
+            raise ConfigError(
+                f"mode_b_head_read_bytes must be >= 65536, got {value}"
+            )
+        return value
+    if name == "mode_b_preview_max_bytes":
+        try:
+            value = int(raw)
+        except (TypeError, ValueError) as exc:
+            raise ConfigError(
+                f"{name!r} must be an integer, got {raw!r}"
+            ) from exc
+        if value < 1048576:
+            raise ConfigError(
+                f"mode_b_preview_max_bytes must be >= 1048576, got {value}"
+            )
+        return value
     if name in {
         "suggest_min_subject_frac",
         "suggest_edge_margin_frac",
@@ -353,4 +469,16 @@ def _validate(cfg: Config) -> None:
         raise ConfigError(
             "thresholds must satisfy soft < good < perfect "
             f"(got soft={thresholds[0]}, good={thresholds[1]}, perfect={thresholds[2]})"
+        )
+    if cfg.triage_near_miss_log > cfg.triage_conf:
+        raise ConfigError(
+            "triage_near_miss_log must be <= triage_conf "
+            f"(got near_miss_log={cfg.triage_near_miss_log}, "
+            f"triage_conf={cfg.triage_conf})"
+        )
+    if cfg.mode == "fast" and cfg.triage:
+        # Both skip libraw; combining them is meaningless. Reject at
+        # config-validation time with a clear message (spec § 4.1).
+        raise ConfigError(
+            "--triage and --mode fast both skip libraw; pick one"
         )

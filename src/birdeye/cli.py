@@ -294,6 +294,47 @@ def batch_cmd(
         "--suggest-enable/--no-suggest-enable",
         help="Toggle conservative crop/exposure suggestions (default on).",
     ),
+    profile_stages: Optional[bool] = typer.Option(
+        None,
+        "--profile-stages/--no-profile-stages",
+        help=(
+            "Per-image pipeline stage timings: stderr summary + "
+            "out_dir/profile.csv (default off)."
+        ),
+    ),
+    triage: Optional[bool] = typer.Option(
+        None,
+        "--triage/--no-triage",
+        help=(
+            "Run embedded-JPEG triage YOLO before libraw demosaic; skip "
+            "bird-empty files. Default off."
+        ),
+    ),
+    triage_imgsz: Optional[int] = typer.Option(
+        None, "--triage-imgsz", help="YOLO input size for triage pass (multiple of 32, 320..1280)."
+    ),
+    triage_conf: Optional[float] = typer.Option(
+        None, "--triage-conf", help="Confidence threshold below which triage declares no bird."
+    ),
+    triage_near_miss_log: Optional[float] = typer.Option(
+        None,
+        "--triage-near-miss-log",
+        help="Log triage-skipped files whose max_conf is >= this floor.",
+    ),
+    mode: Optional[str] = typer.Option(
+        None,
+        "--mode",
+        help=(
+            "Batch read mode: 'full' (default) reads each RAW fully; "
+            "'fast' reads only the embedded JPEG preview (Mode B). "
+            "Mutually exclusive with --triage."
+        ),
+    ),
+    fast: bool = typer.Option(
+        False,
+        "--fast",
+        help="Shorthand for --mode fast.",
+    ),
     config: Optional[Path] = typer.Option(
         None, "--config", help="Override path to config.toml."
     ),
@@ -324,6 +365,11 @@ def batch_cmd(
             typer.echo(f"error: {exc}", err=True)
             raise typer.Exit(EXIT_USAGE) from exc
 
+    # --fast is an alias for --mode fast; --mode wins when both passed.
+    effective_mode: Optional[str] = mode
+    if effective_mode is None and fast:
+        effective_mode = "fast"
+
     cli_overrides: dict = {
         "workers": workers,
         "out_dir": out_dir,
@@ -343,6 +389,12 @@ def batch_cmd(
         "threshold_good": threshold_good,
         "threshold_soft": threshold_soft,
         "suggest_enable": suggest_enable,
+        "profile_stages": profile_stages,
+        "triage": triage,
+        "triage_imgsz": triage_imgsz,
+        "triage_conf": triage_conf,
+        "triage_near_miss_log": triage_near_miss_log,
+        "mode": effective_mode,
     }
     cfg, _provenance = _resolve_config_or_die(cli_overrides, config)
 

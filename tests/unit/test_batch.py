@@ -583,7 +583,7 @@ def test_c20_csv_header_matches_spec(tmp_path, io_patch, clean_env):
         "sharpness_eye,sharpness_surround,sharpness_global_p95,"
         "detection_bbox,detection_confidence,"
         "camera,lens,aperture,shutter,iso,"
-        "suggestions,run_id,run_ts"
+        "suggestions,run_id,run_ts,triage_skipped,score_substrate"
     )
     assert first == expected
 
